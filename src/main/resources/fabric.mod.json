@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "zakobakadsl",
+  "version": "${version}",
+  "name": "WJiangzhi's ZakoBak Automation DSL",
+  "description": "Declarative scheduling extension for BaruSikoZako: cron expressions, fixed intervals, lifecycle conditions and server events, written in a small purpose-built language.",
+  "authors": ["WJiangzhi"],
+  "license": "MIT",
+  "icon": "assets/zakobakadsl/icon.png",
+  "environment": "*",
+  "entrypoints": {
+    "barusikozako:backup_api": [
+      "io.github.wjiangzhi.zakobakadsl.integration.AdslEntrypoint"
+    ]
+  },
+  "depends": {
+    "barusikozako_api": ">=1.3.0",
+    "fabricloader": "*",
+    "java": ">=17"
+  }
+}

@@ -1,0 +1,17 @@
+.gradle/
+build/
+out/
+*.class
+*.log
+.idea/
+*.iml
+.DS_Store
+
+# 本地运行产生的会话数据
+run/
+
+# 交付用的构建产物，不纳入版本管理
+dist/
+
+# ai产物
+docs/

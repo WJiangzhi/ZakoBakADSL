@@ -1,0 +1,25 @@
+// ZakoBakADSL 通用自动备份方案
+// 本脚本开箱即用，无需额外修改
+
+main {
+    interval(1h) -> {
+        backupJob.commit()
+    }
+
+    // 备份成功时通知管理员
+    event(backup.completed) -> {
+        sendMessage.toAdmins("自动备份已完成")
+    }
+
+    // 备份失败时通知管理员
+    event(backup.failed) -> {
+        sendMessage.toAdmins("备份失败，请检查服务器日志")
+    }
+}
+
+// 每天首次满足空服条件时备份
+lifecycle(1d) {
+    if (empty) -> {
+        backupJob.commit()
+    }
+}
