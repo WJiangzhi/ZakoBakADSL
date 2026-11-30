@@ -37,8 +37,6 @@ ZakoBak Automation DSL（ZakoBakADSL）是 [BaruSikoZako](https://github.com/ZCT
 
 如果启用了主模组的集成授权检查，请在 `config/barusikozako/api.yml` 中允许集成 `zakobakadsl`，并按所需功能授予权限。
 
-**迁移提示：** 当前 0.1.0 语法与旧脚本不兼容。顶层 `cron`、`interval` 和 `event` 需要放进 `main { ... }`，`lifecycle` 放在 `main` 外。默认脚本目录改为 `config/zakobakadsl/scripts`；已有配置中显式指定的目录仍会生效，旧文件不会自动移动。
-
 ## 快速开始
 
 ```bsza
@@ -145,8 +143,6 @@ Partial real-game testing has been performed on **Minecraft 1.20.1 / Forge 47.4.
 
 If integration authorization is enabled, allow `zakobakadsl` and grant the required permissions in the host's `config/barusikozako/api.yml`.
 
-**Migration:** The current 0.1.0 language is incompatible with older scripts. Top-level `cron`, `interval`, and `event` belong inside `main { ... }`; `lifecycle` belongs outside it. The default script directory is now `config/zakobakadsl/scripts`; an existing explicit directory setting still takes precedence, and old files are not moved automatically.
-
 ## Quick Start
 
 ```bsza
@@ -214,5 +210,7 @@ Automated tests use a virtual clock, virtual executor, and mock host; they do no
 This project is licensed under the MIT License.
 
 [Changelog](CHANGELOG.md) · [Issues](https://github.com/WJiangzhi/ZakoBakADSL/issues) · [License](LICENSE)
+
+---
 
 * _Note: This mod is an independently developed and maintained extension based on the `BaruSikoZako` API. Please __do not__ submit issues related to this extension to the upstream project._
