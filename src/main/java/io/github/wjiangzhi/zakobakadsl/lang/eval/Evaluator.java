@@ -10,6 +10,8 @@ import java.math.BigDecimal;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.temporal.ChronoUnit;
+import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -69,7 +71,69 @@ public final class Evaluator {
             return new Value.BooleanValue(!asBoolean(eval(unary.operand(), context, !positive), unary.op()));
         }
         if (expression instanceof Nodes.Binary binary) return evalBinary(binary, context, positive);
+        if (expression instanceof Nodes.Ternary ternary) {
+            boolean cond = asBoolean(eval(ternary.condition(), context, false), "?:");
+            return eval(cond ? ternary.thenExpr() : ternary.elseExpr(), context, positive);
+        }
+        if (expression instanceof Nodes.InRange range) return evalInRange(range, context);
+        if (expression instanceof Nodes.InSet set) return evalInSet(set, context);
+        if (expression instanceof Nodes.BlockExpr block) return evalBlockExpr(block, context);
         throw new EvalException("Unsupported expression node");
+    }
+
+    private Value evalInRange(Nodes.InRange range, EvalContext context) {
+        Value value = eval(range.value(), context, false);
+        Value start = eval(range.start(), context, false);
+        Value end = eval(range.end(), context, false);
+        if (value instanceof Value.TimeValue v && start instanceof Value.TimeValue s && end instanceof Value.TimeValue e) {
+            LocalTime vt = v.value().truncatedTo(ChronoUnit.SECONDS);
+            LocalTime st = s.value().truncatedTo(ChronoUnit.SECONDS);
+            LocalTime et = e.value().truncatedTo(ChronoUnit.SECONDS);
+            boolean matched = !st.isAfter(et)
+                ? (!vt.isBefore(st) && !vt.isAfter(et))
+                : (!vt.isBefore(st) || !vt.isAfter(et));
+            return new Value.BooleanValue(matched);
+        }
+        return new Value.BooleanValue(compare(value, start) >= 0 && compare(value, end) <= 0);
+    }
+
+    private Value evalInSet(Nodes.InSet set, EvalContext context) {
+        Value value = eval(set.value(), context, false);
+        for (Nodes.Expr element : set.elements()) {
+            if (equalsValue(value, eval(element, context, false))) {
+                return new Value.BooleanValue(true);
+            }
+        }
+        return new Value.BooleanValue(false);
+    }
+
+    private Value evalBlockExpr(Nodes.BlockExpr block, EvalContext context) {
+        Map<String, Value> localVars = new HashMap<>(context.variables());
+        EvalContext localCtx = new EvalContext(context.date(), context.time(), context.state(),
+            context.catchUp(), context.idleMillis(), localVars, context.catchUpTarget(),
+            context.backupRunning(), context.sinceLastBackupMillis(), context.uptimeMillis(),
+            context.lastBackupResult(), context.backupFailStreak());
+        Value returned = executeCondStmts(block.statements(), localCtx, localVars);
+        if (returned == null) throw new EvalException("cond block did not return a Boolean");
+        return returned;
+    }
+
+    private Value executeCondStmts(List<Nodes.CondStmt> statements, EvalContext context, Map<String, Value> localVars) {
+        for (Nodes.CondStmt stmt : statements) {
+            if (stmt instanceof Nodes.CondVar varDecl) {
+                localVars.put(varDecl.name(), eval(varDecl.value(), context, false));
+            } else if (stmt instanceof Nodes.CondAssign assign) {
+                localVars.put(assign.name(), eval(assign.value(), context, false));
+            } else if (stmt instanceof Nodes.CondReturn ret) {
+                return eval(ret.value(), context, false);
+            } else if (stmt instanceof Nodes.CondIf condIf) {
+                boolean matched = asBoolean(eval(condIf.guard(), context, false), "if");
+                List<Nodes.CondStmt> branch = matched ? condIf.thenBranch() : condIf.elseBranch();
+                Value returned = executeCondStmts(branch, context, localVars);
+                if (returned != null) return returned;
+            }
+        }
+        return null;
     }
 
     private Value evalName(Nodes.Name name, EvalContext context) {
@@ -83,6 +147,13 @@ public final class Evaluator {
                 if (context.idleMillis() == null) throw new EvalException("Idle time is unavailable");
                 yield new Value.DurationValue(context.idleMillis());
             }
+            case "MON" -> new Value.IntegerValue(1L);
+            case "TUE" -> new Value.IntegerValue(2L);
+            case "WED" -> new Value.IntegerValue(3L);
+            case "THU" -> new Value.IntegerValue(4L);
+            case "FRI" -> new Value.IntegerValue(5L);
+            case "SAT" -> new Value.IntegerValue(6L);
+            case "SUN" -> new Value.IntegerValue(7L);
             default -> {
                 Value variable = context.variables().get(name.name());
                 if (variable == null) throw new EvalException("Unknown identifier at runtime: " + name.name());
@@ -92,6 +163,24 @@ public final class Evaluator {
     }
 
     private Value evalProperty(Nodes.Property property, EvalContext context) {
+        if (property.target() instanceof Nodes.Name namespace) {
+            if (namespace.name().equals("backup")) {
+                return switch (property.name()) {
+                    case "running" -> new Value.BooleanValue(context.backupRunning());
+                    case "sinceLast" -> new Value.DurationValue(context.sinceLastBackupMillis() != null
+                        ? context.sinceLastBackupMillis() : context.uptimeMillis());
+                    case "lastResult" -> new Value.StringValue(context.lastBackupResult());
+                    case "failStreak" -> new Value.IntegerValue(context.backupFailStreak());
+                    default -> throw new EvalException("Unknown property: backup." + property.name());
+                };
+            }
+            if (namespace.name().equals("server")) {
+                if (property.name().equals("uptime")) {
+                    return new Value.DurationValue(context.uptimeMillis());
+                }
+                throw new EvalException("Unknown property: server." + property.name());
+            }
+        }
         Value target = eval(property.target(), context, false);
         if (target instanceof Value.DurationValue duration) {
             double divisor = switch (property.name()) {
@@ -124,6 +213,7 @@ public final class Evaluator {
                 case "day" -> new Value.IntegerValue(date.value().getDayOfMonth());
                 case "weekday" -> new Value.IntegerValue(date.value().getDayOfWeek().getValue());
                 case "century" -> new Value.IntegerValue(Math.floorDiv(date.value().getYear() - 1, 100) + 1);
+                case "isWeekend" -> new Value.BooleanValue(date.value().getDayOfWeek().getValue() >= 6);
                 default -> throw new EvalException("Unknown property: date." + property.name());
             };
         }

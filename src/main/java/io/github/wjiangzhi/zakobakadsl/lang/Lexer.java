@@ -7,16 +7,19 @@ import io.github.wjiangzhi.zakobakadsl.diag.Diagnostic;
 import io.github.wjiangzhi.zakobakadsl.diag.DiagnosticException;
 import io.github.wjiangzhi.zakobakadsl.diag.Pos;
 
+import java.util.ArrayDeque;
+
 /**
  * 手写词法器。
  *
- * <p>支持：{@code //} 单行注释、{@code /* ... *}{@code /} 多行注释、双引号字符串、
- * 整数、小数、时长字面量（{@code 30s} / {@code 1m} / {@code 1h} / {@code 1d}）以及
+ * <p>支持：{@code //} 单行注释、{@code /* ... *}{@code /} 多行注释、双引号字符串（含 {@code ${...}} 插值）、
+ * 整数、小数、时长字面量（{@code 500ms} / {@code 30s} / {@code 1m} / {@code 1h30m} / {@code 1d}）以及
  * 语言定义的运算符。
  */
 public final class Lexer {
     private final String file;
     private final String source;
+    private final ArrayDeque<Integer> interpBraces = new ArrayDeque<>();
     private int index;
     private int line = 1;
     private int column = 1;
@@ -50,9 +53,19 @@ public final class Lexer {
         switch (c) {
             case '{':
                 advance();
+                if (!interpBraces.isEmpty()) {
+                    interpBraces.push(interpBraces.pop() + 1);
+                }
                 return new Token(TokenType.LBRACE, "{", start);
             case '}':
                 advance();
+                if (!interpBraces.isEmpty()) {
+                    int depth = interpBraces.pop();
+                    if (depth == 0) {
+                        return scanStringSegment(start, true);
+                    }
+                    interpBraces.push(depth - 1);
+                }
                 return new Token(TokenType.RBRACE, "}", start);
             case '(':
                 advance();
@@ -62,22 +75,48 @@ public final class Lexer {
                 return new Token(TokenType.RPAREN, ")", start);
             case '+':
                 advance();
+                if (peek() == '=') {
+                    advance();
+                    return new Token(TokenType.PLUS_ASSIGN, "+=", start);
+                }
                 return new Token(TokenType.PLUS, "+", start);
             case '*':
                 advance();
+                if (peek() == '=') {
+                    advance();
+                    return new Token(TokenType.STAR_ASSIGN, "*=", start);
+                }
                 return new Token(TokenType.STAR, "*", start);
             case '/':
                 advance();
+                if (peek() == '=') {
+                    advance();
+                    return new Token(TokenType.SLASH_ASSIGN, "/=", start);
+                }
                 return new Token(TokenType.SLASH, "/", start);
             case '%':
                 advance();
+                if (peek() == '=') {
+                    advance();
+                    return new Token(TokenType.PERCENT_ASSIGN, "%=", start);
+                }
                 return new Token(TokenType.PERCENT, "%", start);
             case ',':
                 advance();
                 return new Token(TokenType.COMMA, ",", start);
             case '.':
                 advance();
+                if (peek() == '.') {
+                    advance();
+                    return new Token(TokenType.DOTDOT, "..", start);
+                }
                 return new Token(TokenType.DOT, ".", start);
+            case '?':
+                advance();
+                return new Token(TokenType.QUESTION, "?", start);
+            case ':':
+                advance();
+                return new Token(TokenType.COLON, ":", start);
             case '&':
                 advance();
                 if (peek() == '&') {
@@ -125,6 +164,10 @@ public final class Lexer {
                 if (peek() == '>') {
                     advance();
                     return new Token(TokenType.ARROW, "->", start);
+                }
+                if (peek() == '=') {
+                    advance();
+                    return new Token(TokenType.MINUS_ASSIGN, "-=", start);
                 }
                 return new Token(TokenType.MINUS, "-", start);
             default:
@@ -175,18 +218,47 @@ public final class Lexer {
         } catch (NumberFormatException overflow) {
             throw error(start, "Integer literal is too large: " + digits);
         }
-        // 数字后面紧挨字母时按“时长字面量”处理；负数不在语言范围内。
+        // 数字后面紧挨字母时按“时长字面量”处理（支持 500ms 及复合时长如 1h30m）。
         if (index < source.length() && isIdentStart(source.charAt(index))) {
-            int unitStart = index;
-            while (index < source.length() && isIdentPart(source.charAt(index))) advance();
-            String unit = source.substring(unitStart, index);
-            long millis = unitMillis(unit, start);
-            String text = digits + unit;
-            try {
-                return new Token(TokenType.DURATION, text, start, Math.multiplyExact(value, millis));
-            } catch (ArithmeticException overflow) {
-                throw error(start, "Duration literal is too large: " + text);
+            long totalMillis = 0L;
+            long partValue = value;
+            Pos partPos = start;
+            while (true) {
+                int unitStart = index;
+                while (index < source.length() && Character.isLetter(source.charAt(index))) advance();
+                String unit = source.substring(unitStart, index);
+                long millis = unitMillis(unit, partPos);
+                try {
+                    totalMillis = Math.addExact(totalMillis, Math.multiplyExact(partValue, millis));
+                } catch (ArithmeticException overflow) {
+                    throw error(start, "Duration literal is too large: " + source.substring(begin, index));
+                }
+                if (index >= source.length()) break;
+                char next = source.charAt(index);
+                if (isAsciiDigit(next)) {
+                    partPos = pos();
+                    int segBegin = index;
+                    while (index < source.length() && isAsciiDigit(source.charAt(index))) advance();
+                    if (index < source.length() && Character.isDigit(source.charAt(index))) {
+                        throw nonAsciiDigitError(pos(), source.charAt(index));
+                    }
+                    String segDigits = source.substring(segBegin, index);
+                    try {
+                        partValue = Long.parseLong(segDigits);
+                    } catch (NumberFormatException overflow) {
+                        throw error(partPos, "Duration literal is too large: " + source.substring(begin, index));
+                    }
+                    if (index >= source.length() || !isIdentStart(source.charAt(index))) {
+                        throw error(partPos, "Duration segment is missing a unit: " + segDigits);
+                    }
+                    continue;
+                }
+                if (Character.isDigit(next)) {
+                    throw nonAsciiDigitError(pos(), next);
+                }
+                break;
             }
+            return new Token(TokenType.DURATION, source.substring(begin, index), start, totalMillis);
         }
         return new Token(TokenType.INTEGER, digits, start, value);
     }
@@ -194,17 +266,22 @@ public final class Lexer {
     /** 只支持规范列出的固定单位，不接受大小写混写。 */
     private long unitMillis(String unit, Pos pos) {
         return switch (unit) {
+            case "ms" -> 1L;
             case "s" -> 1_000L;
             case "m" -> 60_000L;
             case "h" -> 3_600_000L;
             case "d" -> 86_400_000L;
             default -> throw new DiagnosticException(file, pos, Diagnostic.Kind.SYNTAX,
-                "Unknown duration unit: " + unit + " (expected s, m, h or d)");
+                "Unknown duration unit: " + unit + " (expected ms, s, m, h or d)");
         };
     }
 
     private Token string(Pos start) {
         advance(); // 开引号
+        return scanStringSegment(start, false);
+    }
+
+    private Token scanStringSegment(Pos start, boolean continuing) {
         StringBuilder out = new StringBuilder();
         while (true) {
             if (index >= source.length()) {
@@ -213,11 +290,17 @@ public final class Lexer {
             char c = source.charAt(index);
             if (c == '"') {
                 advance();
-                return new Token(TokenType.STRING, out.toString(), start);
+                return new Token(continuing ? TokenType.STRING_END : TokenType.STRING, out.toString(), start);
             }
             if (c == '\n') {
                 throw new DiagnosticException(file, start, Diagnostic.Kind.SYNTAX,
                     "String literals cannot span multiple lines");
+            }
+            if (c == '$' && index + 1 < source.length() && source.charAt(index + 1) == '{') {
+                advance();
+                advance();
+                interpBraces.push(0);
+                return new Token(continuing ? TokenType.STRING_MID : TokenType.STRING_START, out.toString(), start);
             }
             if (c == '\\') {
                 Pos escape = pos();
@@ -230,6 +313,7 @@ public final class Lexer {
                 switch (escaped) {
                     case '"' -> out.append('"');
                     case '\\' -> out.append('\\');
+                    case '$' -> out.append('$');
                     case 'n' -> out.append('\n');
                     case 't' -> out.append('\t');
                     case 'r' -> out.append('\r');

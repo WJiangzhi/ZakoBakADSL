@@ -15,4 +15,16 @@ import io.github.wjiangzhi.zakobakadsl.lang.ast.Nodes;
  * @param timeIsCondition   是否包含 {@code time.is(...)}，决定是否参与错过触发回补
  */
 public record ConditionSpec(int index, Nodes.Expr guard, boolean usesServerState, boolean timeIsCondition,
-                            ActionCall.ActionSpec action, Pos pos, boolean once, Pos chain) {}
+                            ActionCall.ActionSpec action, Pos pos, boolean once, Pos chain,
+                            long sustainMillis, long cooldownMillis) {
+
+    public ConditionSpec(int index, Nodes.Expr guard, boolean usesServerState, boolean timeIsCondition,
+                         ActionCall.ActionSpec action, Pos pos, boolean once, Pos chain) {
+        this(index, guard, usesServerState, timeIsCondition, action, pos, once, chain, 0L, 0L);
+    }
+
+    public ConditionSpec {
+        if (sustainMillis < 0) throw new IllegalArgumentException("negative sustain duration");
+        if (cooldownMillis < 0) throw new IllegalArgumentException("negative cooldown");
+    }
+}

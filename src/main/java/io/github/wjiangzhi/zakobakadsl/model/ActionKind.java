@@ -11,11 +11,14 @@ package io.github.wjiangzhi.zakobakadsl.model;
  */
 public enum ActionKind {
     ASSIGN("__variable.assign", false),
+    IF("__if", false),
     SEND_ADMINS("sendMessage.toAdmins", true),
     SEND_PLAYERS("sendMessage.toPlayers", true),
     COMMIT("backupJob.commit", false),
     CANCEL("backupJob.cancel", false),
-    CANCEL_ALL("backupJob.cancelAll", false);
+    CANCEL_ALL("backupJob.cancelAll", false),
+    CANCEL_PENDING("schedule.cancelPending", false),
+    CANCEL_ALL_PENDING("schedule.cancelAllPending", false);
 
     private final String literal;
     private final boolean requiresMessage;
@@ -37,7 +40,7 @@ public enum ActionKind {
     public static ActionKind parse(String namespace, String method) {
         String qualified = (namespace.equals("backupJobs") ? "backupJob" : namespace) + "." + method;
         for (ActionKind kind : values()) {
-            if (kind == ASSIGN) continue;
+            if (kind == ASSIGN || kind == IF) continue;
             if (kind.literal.equals(qualified)) return kind;
         }
         return null;
@@ -46,7 +49,7 @@ public enum ActionKind {
     public static String knownNames() {
         StringBuilder out = new StringBuilder();
         for (ActionKind kind : values()) {
-            if (kind == ASSIGN) continue;
+            if (kind == ASSIGN || kind == IF) continue;
             if (out.length() > 0) out.append(", ");
             out.append(kind.literal);
         }

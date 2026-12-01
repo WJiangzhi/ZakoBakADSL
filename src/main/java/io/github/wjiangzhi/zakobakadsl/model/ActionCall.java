@@ -8,15 +8,28 @@ import io.github.wjiangzhi.zakobakadsl.lang.ast.Nodes;
 
 import java.util.List;
 
-/** 已校验的动作；消息表达式和赋值表达式在执行时求值。 */
-public record ActionCall(ActionKind kind, long delayMillis, String message, Pos pos, String variable, Nodes.Expr expression) {
+/** 已校验的动作；消息表达式、动态延迟和赋值表达式在执行时求值。 */
+public record ActionCall(ActionKind kind, long delayMillis, String message, Pos pos, String variable,
+                         Nodes.Expr expression, Nodes.Expr delayExpression, List<ActionBranch> branches) {
 
     public ActionCall(ActionKind kind, long delayMillis, String message, Pos pos) {
-        this(kind, delayMillis, message, pos, null, null);
+        this(kind, delayMillis, message, pos, null, null, null, List.of());
+    }
+
+    public ActionCall(ActionKind kind, long delayMillis, String message, Pos pos, String variable, Nodes.Expr expression) {
+        this(kind, delayMillis, message, pos, variable, expression, null, List.of());
     }
 
     public ActionCall {
         if (delayMillis < 0) throw new IllegalArgumentException("negative action delay");
+        branches = branches == null ? List.of() : List.copyOf(branches);
+    }
+
+    /** 动作块内的条件分支；{@code guard == null} 表示 {@code else}。 */
+    public record ActionBranch(Nodes.Expr guard, boolean usesServerState, List<ActionCall> calls) {
+        public ActionBranch {
+            calls = List.copyOf(calls);
+        }
     }
 
     public String describe() {

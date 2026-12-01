@@ -44,26 +44,32 @@ Read-only built-ins / 内置只读变量：
 | --- | --- | --- |
 | `empty` | Boolean | `true` when no player is online / 无人在线时为 `true` |
 | `onlines` | Integer | current player count / 当前在线人数 |
-| `date` | Date | current local date / 当前日期 |
+| `date` | Date | current local date (`date.isWeekend` for Sat/Sun) / 当前日期（`date.isWeekend` 判断周末） |
 | `time` | Time | current local time / 当前时间 |
 | `now` | Duration | zero delay (not a timestamp) / 零时长，不是时间戳 |
 | `idle` | Duration | continuously observed empty time / 观察到的连续空服时长 |
+| `backup.running` | Boolean | `true` while a backup task is active / 有备份任务正在运行 |
+| `backup.sinceLast` | Duration | elapsed time since last completed backup (or uptime) / 距上次完成备份的时长 |
+| `backup.lastResult` | String | `"none"`, `"completed"`, `"failed"` or `"cancelled"` / 上次备份结果 |
+| `backup.failStreak` | Integer | consecutive failed backup count / 连续备份失败次数 |
+| `server.uptime` | Duration | elapsed time since scheduler startup / 本次开服已运行时长 |
+| `MON`–`SUN` | Integer | weekday constants `1`–`7` / 星期常量 `1`–`7` |
 
-Operators / 运算符: `+` (string concatenation), `&&`, `||`, `!`, `==`, `!=`, `>`, `<`, `>=`, `<=`.
-Direct `time == time` / `time != time` comparisons are rejected; use `time.is(...)`.
-`Date` supports comparison and ordering.
+Operators / 运算符: `+`, `-`, `*`, `/`, `%`, `&&`, `||`, `!`, `==`, `!=`, `>`, `<`, `>=`, `<=`, `in` (`a..b` / `{a, b}`), `?:`.
+`+` concatenates when either operand is a String, and adds numbers or Durations otherwise.
+Direct `time == time` / `time != time` comparisons are rejected (use `time.is(...)`), while `<`, `<=`, `>`, `>=` and `in start..end` (including cross-midnight ranges such as `Time("23:00:00")..Time("05:00:00")`) compare second-precisely.
+`Date` supports comparison and ordering. String interpolation `"online=${onlines}"` is supported (`\$` escapes `$`).
 
 Comments / 注释: `// line` and `/* block */`.
 
 ## Variables and patterns / 变量与模式
 
-`val` is mutable in memory, `const val` is immutable, and `storage val` is persisted.
-Stored values may be integers, decimals, strings, dates, times or durations. Use
+`val` is mutable in memory, `const val` is immutable (and folds at compile time into `cron`, `interval`, `lifecycle`, and delays), and `storage val` is persisted.
+Variables infer their concrete type (`Boolean`, `Integer`, `Decimal`, `String`, `Date`, `Time`, `Duration`). Use
 `Date("2026/11/29")` and `Time("01:02:03")` to convert strings; `1` and `1.0`
-retain distinct integer and decimal types. Strings can be concatenated with `+`.
+retain distinct integer and decimal types. Compound assignments (`+=`, `-=`, `*=`, `/=`, `%=`) and single-statement arrow assignments (`event(...) -> count += 1`) are supported.
 
-`val` 可在内存中修改，`const val` 不可修改，`storage val` 会持久保存。变量可保存整数、
-小数、字符串、日期、时间和时长；日期和时间字符串须分别通过 `Date()` 和 `Time()` 转换。
+`val` 可在内存中修改，`const val` 不可修改（支持在 `cron`、`interval`、`lifecycle` 和延迟参数中编译期折叠），`storage val` 会持久保存。变量在声明处推断具体类型，支持 `Boolean`、整数、小数、字符串、日期、时间和时长；支持 `+=` 等复合赋值以及单行箭头赋值。
 
 ```bsza
 storage val count = 1
@@ -85,9 +91,11 @@ append `.roundOff` to round. A month is 30 days and a year is 365 days. `when` a
 
 ## Delay / 延迟
 
-An optional first argument specifies the delay: `now`, `0s`, `1s`, `1m`, `1h`, `1d`.
+An optional first argument specifies the delay: `now`, `500ms`, `0s`, `1s`, `1m`, `1h30m`, `1d`, or a `Duration` expression (such as `empty ? now : 1m`).
 `Duration` is a fixed elapsed time, not a calendar period. Delays are registered and
-executed by the scheduler; nothing blocks a thread.
+executed by the scheduler; nothing blocks a thread. Pending delayed actions are cancelled automatically if the script is removed or if an empty/idle-triggered countdown is interrupted by a player joining.
+
+动作可选的第一个参数表示延迟：`now`、`500ms`、`0s`、`1s`、`1m`、`1h30m`、`1d` 或 `Duration` 表达式（如 `empty ? now : 1m`）。`Duration` 表示固定经过时长，不是自然日历周期。延迟由调度器登记执行，不会阻塞线程；当脚本被移除或空服倒计时期间有玩家上线时，尚未执行的延迟动作会自动取消。
 
 动作可选的第一个参数表示延迟：`now`、`0s`、`1s`、`1m`、`1h`、`1d`。`Duration` 表示固定
 经过时长，不是自然日历周期。延迟由调度器登记执行，不会阻塞线程。
@@ -167,13 +175,25 @@ such as `1h` uses Unix-epoch boundaries. Nested schedules keep their own timing.
 
 Condition forms / 条件写法：
 
+`if` and `cond` support steady-state debounce `in <Duration>` (must remain true continuously) and `cooldown(<Duration>)`.
+`cond { ... }` accepts either a single Boolean expression or a multi-statement block with local `val`/`const val`, `if`/`else`, and mandatory `return <Boolean>`.
+
+`if` 与 `cond` 支持稳态防抖 `in <Duration>`（条件连续保持为真才触发）以及 `cooldown(<Duration>)`。
+`cond { ... }` 既可直接写布尔表达式，也可写多语句块（支持局部 `val`/`const val`、`if`/`else` 并必须通过 `return` 返回布尔值）。
+
 ```bsza
 lifecycle(day) {
-    if (empty) -> {
+    if (empty) in 10m -> {
         backupJob.commit(now)
     }
 
-    cond { onlines >= 10 } -> {
+    cond {
+        val threshold = backup.running ? 20 : 10
+        if (onlines >= threshold) {
+            return true
+        }
+        return false
+    } cooldown(1h) -> {
         sendMessage.toAdmins(now, "10 players online / 在线人数达到 10 人")
     }
 }
@@ -209,8 +229,16 @@ read-only properties, so `time.is(time.hour, 0, 0)` is valid.
 ## Interval
 
 ```bsza
-main { interval(4h) -> backupJob.commit(now) }
+main {
+    interval(4h) -> backupJob.commit(now)
+    interval(4h, after = 15m) -> backupJob.commit()
+    interval(4h, next = false) if (!empty) -> backupJob.commit()
+}
 ```
+
+The first fire happens one period after registration (or after `after = <Duration>`, or immediately with `next = false`; `next = true` matches the default). `cron`, `interval`, and `event` all accept optional `if (<expr>)` guards and `cooldown(<Duration>)`, and action blocks inside `cron`/`interval`/`event`/`cond` support single-level `if`/`elif`/`else`.
+
+首次触发默认发生在注册后经过一个周期（可用 `after = <Duration>` 指定首次延迟，或用 `next = false` 立即触发一次；`next = true` 表示无初始执行）。`cron`、`interval` 与 `event` 均支持可选的 `if (<expr>)` 守卫与 `cooldown(<Duration>)`，动作块内支持单层 `if`/`elif`/`else`。
 
 The first fire happens one period after registration, then every period. Periods do
 not follow the calendar, and a long action never shifts the next schedule. Zero and
@@ -271,6 +299,8 @@ and ends between two samples. Each event block is rate-limited to protect agains
 | `backupJob.commit` | `(Duration)` | submit a backup task |
 | `backupJob.cancel` | `(Duration)` | cancel the most recent unfinished backup of this extension |
 | `backupJob.cancelAll` | `(Duration)` | cancel every in-flight backup of this extension |
+| `schedule.cancelPending` | `(Duration)` | cancel pending delayed actions queued by the current script |
+| `schedule.cancelAllPending` | `(Duration)` | cancel all pending delayed actions across all scripts |
 
 The delay may be omitted, for example `backupJob.commit()` or `sendMessage.toPlayers("hello")`.
 

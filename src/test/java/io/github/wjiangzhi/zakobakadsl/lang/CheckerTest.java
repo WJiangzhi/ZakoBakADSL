@@ -415,4 +415,94 @@ class CheckerTest {
             main { event(backup.failed) if (123) -> backupJob.commit() }
             """).message().contains("must be a Boolean expression"));
     }
+
+    @Test
+    void checksCondBlocksRangesSetsBuiltinsIntervalOptionsAndDynamicDelays() {
+        CompiledScript valid = Fixtures.script("""
+            storage val failCount = 0
+            main {
+                cron("0 */30 * * * *") if (!empty && !backup.running) cooldown(5m) -> {
+                    if (!empty) {
+                        sendMessage.toPlayers("warn: ${onlines} players")
+                    }
+                    backupJob.commit(empty ? now : 1m30s)
+                }
+                interval(4h, after = 15m) if (backup.sinceLast >= 1h && server.uptime >= 10m) -> backupJob.commit()
+                interval(4h, next = true) -> backupJob.commit()
+                event(backup.failed) cooldown(1h) -> failCount += 1
+            }
+            lifecycle(day) {
+                if (time in Time("23:00:00")..Time("05:00:00") && (date.isWeekend || date.weekday in { MON, FRI })) in 20m -> {
+                    backupJob.commit()
+                }
+                cond {
+                    val limit = empty ? 1 : 5
+                    if (onlines >= limit) {
+                        return true
+                    } else {
+                        return false
+                    }
+                } -> backupJob.commit()
+            }
+            """);
+        assertTrue(valid.crons().get(0).usesServerState());
+        assertEquals(300_000L, valid.crons().get(0).cooldownMillis());
+        assertEquals(900_000L, valid.intervals().get(0).initialDelayMillis());
+        assertEquals(4 * 3_600_000L, valid.intervals().get(1).initialDelayMillis());
+        assertEquals(3_600_000L, valid.events().get(0).cooldownMillis());
+        assertEquals(1_200_000L, valid.lifecycles().get(0).conditions().get(0).sustainMillis());
+        assertTrue(valid.crons().get(0).action().calls().get(1).delayExpression() != null);
+
+        // cond 块缺少 return 或部分分支未 return
+        assertTrue(firstDiagnostic("""
+            lifecycle(day) {
+                cond {
+                    val x = 1
+                } -> backupJob.commit()
+            }
+            """).message().contains("must return a Boolean on all paths"));
+        assertTrue(firstDiagnostic("""
+            lifecycle(day) {
+                cond {
+                    if (empty) { return true }
+                } -> backupJob.commit()
+            }
+            """).message().contains("must return a Boolean on all paths"));
+        // cond 块禁止修改外部脚本变量
+        assertTrue(firstDiagnostic("""
+            val x = 0
+            lifecycle(day) {
+                cond {
+                    x = 1
+                    return true
+                } -> backupJob.commit()
+            }
+            """).message().contains("cannot mutate script variable"));
+        // 区间类型不匹配
+        assertTrue(firstDiagnostic("""
+            lifecycle(day) {
+                if (time in 1..5) { backupJob.commit() }
+            }
+            """).message().contains("Range 'in start..end' expects"));
+        // 非 Duration 动态延迟
+        assertTrue(firstDiagnostic("""
+            main { cron("0 0 * * * *") -> backupJob.commit(empty ? 1 : 2) }
+            """).message().contains("Duration"));
+    }
+
+    @Test
+    void checksBackupLastResultFailStreakAndScheduleCancelPendingActions() {
+        CompiledScript script = Fixtures.script("""
+            main {
+                event(backup.failed) if (backup.lastResult == "failed" && backup.failStreak >= 2) -> {
+                    schedule.cancelPending()
+                    sendMessage.toAdmins("streak=${backup.failStreak}")
+                }
+                event(server.occupied) -> schedule.cancelAllPending()
+            }
+            """);
+        assertEquals(2, script.events().size());
+        assertTrue(firstDiagnostic("lifecycle(day) { if (backup.unknown) { backupJob.commit() } }")
+            .message().contains("lastResult or failStreak"));
+    }
 }

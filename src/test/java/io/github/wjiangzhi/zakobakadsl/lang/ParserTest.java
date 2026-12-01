@@ -233,4 +233,69 @@ class ParserTest {
         assertTrue(failure.getMessage().contains(fragment),
             () -> "expected '" + fragment + "' in: " + failure.getMessage());
     }
+
+    @Test
+    void parsesNewSyntaxExtensionsAndRejectsInvalidForms() {
+        var program = parse("""
+            main {
+                cron("0 */30 * * * *") if (!empty) cooldown(10m) -> {
+                    if (!empty) {
+                        sendMessage.toPlayers("backup in ${1}m")
+                    } else {
+                        sendMessage.toAdmins("quiet")
+                    }
+                    backupJob.commit(empty ? now : 1m)
+                }
+                interval(4h, after = 15m) if (!backup.running) -> backupJob.commit()
+                interval(4h, next = true) -> backupJob.commit()
+                event(backup.failed) cooldown(30m) -> failCount += 1
+            }
+            lifecycle(day) {
+                if (time in Time("23:00:00")..Time("05:00:00") && date.weekday in { SAT, SUN }) in 20m cooldown(1h) -> {
+                    backupJob.commit()
+                }
+                cond {
+                    val threshold = empty ? 0 : 5
+                    if (onlines >= threshold) {
+                        return true
+                    }
+                    return false
+                } in 5m -> backupJob.commit()
+            }
+            """);
+        var cron = assertInstanceOf(Nodes.CronBlock.class, program.statements().get(0));
+        assertTrue(cron.guard() != null && cron.cooldown() != null);
+        assertEquals("__if", cron.action().calls().get(0).namespace());
+        assertEquals(2, cron.action().calls().get(0).branches().size());
+
+        var intervalAfter = assertInstanceOf(Nodes.IntervalBlock.class, program.statements().get(1));
+        assertTrue(intervalAfter.initialDelay() != null && intervalAfter.guard() != null);
+        var intervalNext = assertInstanceOf(Nodes.IntervalBlock.class, program.statements().get(2));
+        assertTrue(intervalNext.nextFlag() != null);
+
+        var event = assertInstanceOf(Nodes.EventBlock.class, program.statements().get(3));
+        assertTrue(event.cooldown() != null);
+        assertEquals("__variable", event.action().calls().get(0).namespace());
+
+        var lifecycle = assertInstanceOf(Nodes.LifecycleBlock.class, program.statements().get(4));
+        var ifCond = assertInstanceOf(Nodes.IfCondition.class, lifecycle.conditions().get(0));
+        assertTrue(ifCond.sustain() != null && ifCond.cooldown() != null);
+        var condCond = assertInstanceOf(Nodes.CondCondition.class, lifecycle.conditions().get(1));
+        assertInstanceOf(Nodes.BlockExpr.class, condCond.guard());
+        assertTrue(condCond.sustain() != null);
+
+        assertRejected("main { interval(4h, after = 1m, next = true) -> backupJob.commit() }",
+            "both 'after' and 'next'");
+        assertRejected("""
+            main {
+                cron("0 0 * * * *") -> {
+                    if (!empty) {
+                        if (onlines > 1) {
+                            backupJob.commit()
+                        }
+                    }
+                }
+            }
+            """, "Nested if");
+    }
 }

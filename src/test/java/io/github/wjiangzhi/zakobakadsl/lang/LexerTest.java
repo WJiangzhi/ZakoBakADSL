@@ -113,4 +113,33 @@ class LexerTest {
         assertEquals(3, decOverflow.diagnostic().pos().column());
         assertTrue(decOverflow.getMessage().contains("Decimal literal is too large"));
     }
+
+    @Test
+    void readsCompoundDurationsMillisecondsOperatorsAndStringInterpolation() {
+        List<Token> dur = tokens("500ms 1h30m 2m30s500ms");
+        assertEquals(TokenType.DURATION, dur.get(0).type());
+        assertEquals(500L, dur.get(0).value());
+        assertEquals(5_400_000L, dur.get(1).value());
+        assertEquals(150_500L, dur.get(2).value());
+        assertThrows(DiagnosticException.class, () -> tokens("1h30"));
+
+        List<Token> ops = tokens(".. ? : += -= *= /= %=");
+        assertEquals(TokenType.DOTDOT, ops.get(0).type());
+        assertEquals(TokenType.QUESTION, ops.get(1).type());
+        assertEquals(TokenType.COLON, ops.get(2).type());
+        assertEquals(TokenType.PLUS_ASSIGN, ops.get(3).type());
+        assertEquals(TokenType.MINUS_ASSIGN, ops.get(4).type());
+        assertEquals(TokenType.STAR_ASSIGN, ops.get(5).type());
+        assertEquals(TokenType.SLASH_ASSIGN, ops.get(6).type());
+        assertEquals(TokenType.PERCENT_ASSIGN, ops.get(7).type());
+
+        List<Token> interp = tokens("\"a=${x + 1}, \\$b=${y}\"");
+        assertEquals(TokenType.STRING_START, interp.get(0).type());
+        assertEquals("a=", interp.get(0).text());
+        assertEquals(TokenType.IDENT, interp.get(1).type());
+        assertEquals(TokenType.STRING_MID, interp.get(4).type());
+        assertEquals(", $b=", interp.get(4).text());
+        assertEquals(TokenType.STRING_END, interp.get(6).type());
+        assertEquals("", interp.get(6).text());
+    }
 }

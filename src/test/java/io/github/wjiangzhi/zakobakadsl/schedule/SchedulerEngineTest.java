@@ -1372,4 +1372,238 @@ class SchedulerEngineTest {
         executor.runPending();
         assertEquals(List.of("[Hot] ping"), sink.adminMessages);
     }
+
+    @Test
+    void intervalAfterAndNextOptionsControlInitialExecution() {
+        load("""
+            main {
+                interval(1h, next = false) -> sendMessage.toAdmins("immediate")
+                interval(1h, next = true) -> sendMessage.toAdmins("next-only")
+                interval(1h, after = 5m) -> sendMessage.toAdmins("after-5m")
+            }
+            """);
+        // 注册当刻：next=false 立即触发；after=5m 和 next=true 不触发
+        engine.tick();
+        assertEquals(List.of("immediate"), sink.adminMessages);
+
+        clock.advanceMinutes(5);
+        engine.tick();
+        assertEquals(List.of("immediate", "after-5m"), sink.adminMessages);
+
+        clock.advanceMinutes(55);
+        engine.tick();
+        assertEquals(List.of("immediate", "after-5m", "immediate", "next-only"), sink.adminMessages);
+    }
+
+    @Test
+    void cronAndIntervalGuardsAndCooldownsAndSteadyStateSustainWork() {
+        config = Fixtures.withPersistence(config, true);
+        engine.close();
+        engine = new SchedulerEngine(config, clock, sink, states, executor, store);
+        serverState.set(new ServerState(true, 0, true, true));
+
+        load("""
+            storage val failCount = 0
+            main {
+                cron("0 * * * * *") if (!empty) -> sendMessage.toAdmins("cron-guarded")
+                interval(1m, next = false) if (onlines >= 2) cooldown(5m) -> sendMessage.toAdmins("int-cd")
+                event(server.empty) cooldown(10m) -> sendMessage.toAdmins("evt-cd")
+                event(backup.failed) -> failCount += 1
+            }
+            lifecycle(day) {
+                if (onlines >= 3) in 2m -> { sendMessage.toAdmins("sustained") }
+            }
+            """);
+        // 当前空服：cron guard 阻止触发，interval guard 阻止触发，sustained 未满足
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertTrue(sink.adminMessages.isEmpty());
+
+        // 在线人数变为 3（00:01）：interval guard 通过并进入 5m 冷却，sustained 开始计时
+        serverState.set(new ServerState(true, 3, true, true));
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertEquals(List.of("cron-guarded", "int-cd"), sink.adminMessages);
+
+        // 在线人数短暂跌落至 1（00:02）：重置 sustained 计时；int-cd 仍在 5m 冷却中；cron(!empty) 正常再次触发
+        serverState.set(new ServerState(true, 1, true, true));
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertEquals(List.of("cron-guarded", "int-cd", "cron-guarded"), sink.adminMessages);
+
+        // 恢复 3 人（00:03）-> 持续到 00:05 满 2 分钟：sustained 终于触发
+        serverState.set(new ServerState(true, 3, true, true));
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertFalse(sink.adminMessages.contains("sustained"));
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertFalse(sink.adminMessages.contains("sustained"));
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertTrue(sink.adminMessages.contains("sustained"));
+
+        // 事件冷却测试：两次 server.empty 在 10m 内只触发一次
+        engine.onServerEvent(ServerEventType.SERVER_EMPTY);
+        engine.onServerEvent(ServerEventType.SERVER_EMPTY);
+        assertEquals(1, sink.adminMessages.stream().filter("evt-cd"::equals).count());
+
+        // 单行复合赋值
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("f1"),
+            BackupEvent.Kind.FAILED));
+        assertEquals("i:1", engine.variableSnapshot().get("test.bsza|failCount"));
+    }
+
+    @Test
+    void actionBlockIfDynamicDelayBackupBuiltinsAndCondBlockWorkEndToEnd() {
+        executor.runImmediately = false;
+        serverState.set(new ServerState(true, 2, true, true));
+        load("""
+            main {
+                cron("0 0 4 * * *") -> {
+                    if (!empty) {
+                        sendMessage.toPlayers("backup soon: online=${onlines}")
+                    }
+                    backupJob.commit(empty ? now : 1m)
+                }
+            }
+            lifecycle(1h) {
+                cond {
+                    val minUptime = 5m
+                    if (server.uptime < minUptime) {
+                        return false
+                    }
+                    return !backup.running && backup.sinceLast >= 5m
+                } -> sendMessage.toAdmins("ready")
+            }
+            """);
+
+        // 00:00 ~ 00:05：server.uptime 未满 5m，cond 块返回 false
+        engine.tick();
+        executor.runPending();
+        assertTrue(sink.adminMessages.isEmpty());
+
+        // 推进到 00:10：uptime 达 10m，cond 块返回 true
+        clock.advanceMinutes(10);
+        engine.tick();
+        executor.runPending();
+        assertEquals(List.of("ready"), sink.adminMessages);
+
+        // 备份开始期间 backup.running=true，再等 1 小时后因正在备份而不触发
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b1"),
+            BackupEvent.Kind.STARTED));
+        clock.advanceMinutes(60);
+        engine.tick();
+        executor.runPending();
+        assertEquals(1, sink.adminMessages.size());
+
+        // 备份完成：sinceLast 重置，再经过 5m 后可再次满足 cond
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b1"),
+            BackupEvent.Kind.COMPLETED));
+        clock.advanceMinutes(60);
+        engine.tick();
+        executor.runPending();
+        assertEquals(2, sink.adminMessages.size());
+
+        // 到达次日 04:00:00：有人在线时应发送玩家消息且 backupJob.commit 使用 1m (60000ms) 动态延迟（同时新 1h 周期内 cond 也会再次就绪）
+        executor.clear();
+        clock.set(Instant.parse("2026-11-29T04:00:00Z"));
+        engine.tick();
+        assertEquals(List.of(0L, 60_000L, 0L), executor.delays());
+        executor.runPending();
+        assertEquals(List.of("backup soon: online=2"), sink.playerMessages);
+        assertEquals(1, sink.commits);
+    }
+
+    @Test
+    void backupLastResultAndFailStreakTrackEventsAndPersistAcrossRestart() {
+        config = Fixtures.withPersistence(config, true);
+        engine.close();
+        engine = new SchedulerEngine(config, clock, sink, states, executor, store);
+        load("""
+            lifecycle(1h) {
+                if (backup.lastResult == "none" && backup.failStreak == 0) -> { sendMessage.toAdmins("initial") }
+                if (backup.lastResult == "failed" && backup.failStreak == 2) -> { sendMessage.toAdmins("two-fails") }
+                if (backup.lastResult == "cancelled" && backup.failStreak == 2) -> { sendMessage.toAdmins("still-two") }
+                if (backup.lastResult == "completed" && backup.failStreak == 0) -> { sendMessage.toAdmins("recovered") }
+            }
+            """);
+        engine.tick();
+        assertEquals(List.of("initial"), sink.adminMessages);
+
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b1"), BackupEvent.Kind.FAILED));
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b2"), BackupEvent.Kind.FAILED));
+        engine.tick();
+        assertEquals(List.of("initial", "two-fails"), sink.adminMessages);
+
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b3"), BackupEvent.Kind.CANCELLED));
+        engine.tick();
+        assertEquals(List.of("initial", "two-fails", "still-two"), sink.adminMessages);
+
+        // 重启后恢复 lastResult="cancelled" 和 failStreak=2
+        engine.close();
+        engine = new SchedulerEngine(config, clock, sink, states, executor, store);
+        clock.advanceMinutes(60);
+        load("""
+            lifecycle(1h) {
+                if (backup.lastResult == "cancelled" && backup.failStreak == 2) -> { sendMessage.toAdmins("restarted-two") }
+                if (backup.lastResult == "completed" && backup.failStreak == 0) -> { sendMessage.toAdmins("recovered") }
+            }
+            """);
+        engine.tick();
+        assertEquals(List.of("initial", "two-fails", "still-two", "restarted-two"), sink.adminMessages);
+
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("b4"), BackupEvent.Kind.COMPLETED));
+        engine.tick();
+        assertEquals(List.of("initial", "two-fails", "still-two", "restarted-two", "recovered"), sink.adminMessages);
+    }
+
+    @Test
+    void scheduleCancelPendingAndCancelAllPendingCancelQueuedDelayedActions() {
+        config = Fixtures.withPersistence(config, true);
+        executor.runImmediately = false;
+        engine.close();
+        engine = new SchedulerEngine(config, clock, sink, states, executor, store);
+
+        var resA = io.github.wjiangzhi.zakobakadsl.script.ScriptCompiler.compile("a.bsza", home.resolve("a.bsza"), """
+            main {
+                interval(1m, next = false) -> backupJob.commit(30s)
+                event(server.occupied) -> schedule.cancelPending()
+            }
+            """);
+        assertTrue(resA.diagnostics().isEmpty());
+        var resB = io.github.wjiangzhi.zakobakadsl.script.ScriptCompiler.compile("b.bsza", home.resolve("b.bsza"), """
+            main {
+                interval(1m, next = false) -> sendMessage.toAdmins(30s, "from-b")
+                event(backup.cancelled) -> schedule.cancelAllPending()
+            }
+            """);
+        assertTrue(resB.diagnostics().isEmpty());
+        engine.load(List.of(resA.script(), resB.script()));
+        engine.tick();
+        assertEquals(2, executor.registered.size());
+        assertEquals(2, engine.statusSnapshot().pendingActions().size());
+
+        // schedule.cancelPending() 仅取消所属脚本 a.bsza 的延迟动作，保留 b.bsza 的延迟动作
+        engine.onServerEvent(ServerEventType.SERVER_OCCUPIED);
+        executor.runPending();
+        assertEquals(0, sink.commits);
+        assertEquals(List.of("from-b"), sink.adminMessages);
+        assertTrue(engine.statusSnapshot().pendingActions().isEmpty());
+        assertFalse(store.snapshot().keySet().stream().anyMatch(k -> k.startsWith("action|")));
+
+        // 下一周期两边重新排队后，schedule.cancelAllPending() 取消所有脚本的延迟动作
+        executor.clear();
+        sink.adminMessages.clear();
+        clock.advanceMinutes(1);
+        engine.tick();
+        assertEquals(2, executor.registered.size());
+        engine.onBackupEvent(new BackupEvent(new io.github.zct_studio.barusikozako.api.TaskId("c1"),
+            BackupEvent.Kind.CANCELLED));
+        executor.runPending();
+        assertEquals(0, sink.commits);
+        assertTrue(sink.adminMessages.isEmpty());
+        assertTrue(engine.statusSnapshot().pendingActions().isEmpty());
+        assertFalse(store.snapshot().keySet().stream().anyMatch(k -> k.startsWith("action|")));
+    }
 }

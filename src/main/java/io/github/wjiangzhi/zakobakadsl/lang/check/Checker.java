@@ -53,10 +53,13 @@ import java.util.Set;
  */
 public final class Checker {
     private static final int MAX_MESSAGE_LENGTH = 512;
+    private static final Set<String> WEEKDAYS = Set.of("MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN");
     private static final Set<String> RESERVED_NAMES = Set.of(
-        "date", "time", "idle", "now", "empty", "onlines", "true", "false");
+        "date", "time", "idle", "now", "empty", "onlines", "backup", "server", "in", "return",
+        "true", "false", "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN");
 
-    private static final Set<String> RUNTIME_GLOBALS = Set.of("date", "time", "idle", "empty", "onlines");
+    private static final Set<String> RUNTIME_GLOBALS = Set.of(
+        "date", "time", "idle", "empty", "onlines", "backup", "server");
 
     private record DiagKey(Pos pos, String message) {}
 
@@ -65,6 +68,8 @@ public final class Checker {
     private final Map<String, Nodes.Variable> variables = new LinkedHashMap<>();
     private final Map<String, Type> variableTypes = new LinkedHashMap<>();
     private final Map<String, Value> constValues = new LinkedHashMap<>();
+    private final List<Map<String, Type>> localScopes = new ArrayList<>();
+    private final List<Set<String>> localConsts = new ArrayList<>();
     private final Evaluator constEvaluator = new Evaluator();
     private final Set<DiagKey> seenDiagnostics = new HashSet<>();
 
@@ -162,12 +167,35 @@ public final class Checker {
                     "Invalid cron expression \"" + text + "\": " + invalid.getMessage());
             }
         }
-        return new CronSpec(index, parsed, checkAction(block.action(), "cron"), block.pos());
+        Nodes.Expr guard = block.guard();
+        boolean usesServerState = false;
+        if (guard != null) {
+            checkBooleanGuard(guard);
+            usesServerState = usesServerState(guard);
+        }
+        long cooldownMillis = block.cooldown() == null ? 0L : foldConstDuration(block.cooldown(), "cooldown", false);
+        return new CronSpec(index, parsed, guard, usesServerState, cooldownMillis,
+            checkAction(block.action(), "cron"), block.pos());
     }
 
     private IntervalSpec checkInterval(int index, Nodes.IntervalBlock block) {
         long periodMillis = foldConstDuration(block.period(), "interval", true);
-        return new IntervalSpec(index, periodMillis, checkAction(block.action(), "interval"), block.pos());
+        long initialDelayMillis = periodMillis;
+        if (block.initialDelay() != null) {
+            initialDelayMillis = foldConstDuration(block.initialDelay(), "interval after", false);
+        } else if (block.nextFlag() != null) {
+            boolean nextOnly = foldConstBoolean(block.nextFlag(), "interval next");
+            initialDelayMillis = nextOnly ? periodMillis : 0L;
+        }
+        Nodes.Expr guard = block.guard();
+        boolean usesServerState = false;
+        if (guard != null) {
+            checkBooleanGuard(guard);
+            usesServerState = usesServerState(guard);
+        }
+        long cooldownMillis = block.cooldown() == null ? 0L : foldConstDuration(block.cooldown(), "cooldown", false);
+        return new IntervalSpec(index, periodMillis, initialDelayMillis, guard, usesServerState,
+            cooldownMillis, checkAction(block.action(), "interval"), block.pos());
     }
 
     private EventSpec checkEvent(int index, Nodes.EventBlock block) {
@@ -184,11 +212,11 @@ public final class Checker {
         boolean usesServerState = false;
         if (guard != null) {
             checkBooleanGuard(guard);
-            usesServerState = mentionsName(guard, "empty")
-                || mentionsName(guard, "onlines")
-                || mentionsName(guard, "idle");
+            usesServerState = usesServerState(guard);
         }
-        return new EventSpec(index, events, guard, usesServerState, checkAction(block.action(), "event"), block.pos());
+        long cooldownMillis = block.cooldown() == null ? 0L : foldConstDuration(block.cooldown(), "cooldown", false);
+        return new EventSpec(index, events, guard, usesServerState, cooldownMillis,
+            checkAction(block.action(), "event"), block.pos());
     }
 
     private LifecycleSpec checkLifecycle(int index, Nodes.LifecycleBlock block, List<Diagnostic> diagnostics) {
@@ -225,15 +253,21 @@ public final class Checker {
             Nodes.Action action;
             Pos pos;
             Pos chain = null;
+            Nodes.Expr sustainExpr;
+            Nodes.Expr cooldownExpr;
             if (node instanceof Nodes.IfCondition branch) {
                 guard = branch.guard();
                 action = branch.action();
                 pos = branch.pos();
                 chain = branch.chain();
+                sustainExpr = branch.sustain();
+                cooldownExpr = branch.cooldown();
             } else if (node instanceof Nodes.CondCondition branch) {
                 guard = branch.guard();
                 action = branch.action();
                 pos = branch.pos();
+                sustainExpr = branch.sustain();
+                cooldownExpr = branch.cooldown();
             } else {
                 continue;
             }
@@ -254,11 +288,12 @@ public final class Checker {
                 continue;
             }
             try {
+                long sustainMillis = sustainExpr == null ? 0L : foldConstDuration(sustainExpr, "sustain 'in'", true);
+                long cooldownMillis = cooldownExpr == null ? 0L : foldConstDuration(cooldownExpr, "cooldown", false);
                 ActionCall.ActionSpec checkedAction = checkAction(action, "condition");
-                conditions.add(new ConditionSpec(position, guard, mentionsName(guard, "empty")
-                    || mentionsName(guard, "onlines") || mentionsName(guard, "idle"), mentionsTimeIs(guard),
+                conditions.add(new ConditionSpec(position, guard, usesServerState(guard), mentionsTimeIs(guard),
                     checkedAction, pos, !(node instanceof Nodes.IfCondition branch) || branch.once(),
-                    chain));
+                    chain, sustainMillis, cooldownMillis));
             } catch (DiagnosticException rejected) {
                 recordDiagnostic(diagnostics, rejected.diagnostic());
             }
@@ -296,6 +331,20 @@ public final class Checker {
     private ActionCall.ActionSpec checkAction(Nodes.Action action, String owner) {
         List<ActionCall> calls = new ArrayList<>(action.calls().size());
         for (Nodes.Call call : action.calls()) {
+            if (call.namespace().equals("__if")) {
+                List<ActionCall.ActionBranch> checkedBranches = new ArrayList<>(call.branches().size());
+                for (Nodes.ActionBranch branch : call.branches()) {
+                    boolean branchUsesState = false;
+                    if (branch.guard() != null) {
+                        checkBooleanGuard(branch.guard());
+                        branchUsesState = usesServerState(branch.guard());
+                    }
+                    ActionCall.ActionSpec subSpec = checkAction(new Nodes.Action(branch.pos(), branch.calls()), "action if");
+                    checkedBranches.add(new ActionCall.ActionBranch(branch.guard(), branchUsesState, subSpec.calls()));
+                }
+                calls.add(new ActionCall(ActionKind.IF, 0L, null, call.pos(), null, null, null, checkedBranches));
+                continue;
+            }
             if (call.namespace().equals("__variable")) {
                 Nodes.Variable variable = variables.get(call.method());
                 if (variable == null) {
@@ -333,7 +382,33 @@ public final class Checker {
                     call.qualifiedName() + " expects " + required + " argument(s), optionally preceded by a delay");
             }
             boolean hasDelay = count == required + 1;
-            long delay = hasDelay ? delayOf(call.args().get(0), call.qualifiedName()) : 0L;
+            long delay = 0L;
+            Nodes.Expr delayExpression = null;
+            if (hasDelay) {
+                Nodes.Expr delayArg = call.args().get(0);
+                if (delayArg instanceof Nodes.DurationLit literal) {
+                    delay = literal.millis();
+                } else if (delayArg instanceof Nodes.Name name && name.name().equals("now")) {
+                    delay = 0L;
+                } else {
+                    Type delayType = typeOf(delayArg);
+                    if (delayType != Type.DURATION) {
+                        throw new DiagnosticException(scriptId, delayArg.pos(), Diagnostic.Kind.TYPE,
+                            "The first argument of " + call.qualifiedName()
+                                + " must be a duration literal or Duration expression (now, 0s, 1s, 1m, 1h or 1d)");
+                    }
+                    Value folded = tryFoldConst(delayArg);
+                    if (folded instanceof Value.DurationValue duration) {
+                        if (duration.millis() < 0L) {
+                            throw new DiagnosticException(scriptId, delayArg.pos(), Diagnostic.Kind.TYPE,
+                                "The delay of " + call.qualifiedName() + " cannot be negative");
+                        }
+                        delay = duration.millis();
+                    } else {
+                        delayExpression = delayArg;
+                    }
+                }
+            }
             Nodes.Expr messageExpression = kind.requiresMessage() ? call.args().get(hasDelay ? 1 : 0) : null;
             String message = null;
             if (messageExpression != null) {
@@ -352,29 +427,22 @@ public final class Checker {
                     message = folded.value();
                 }
             }
-            calls.add(new ActionCall(kind, delay, message, call.pos(), null, message == null ? messageExpression : null));
+            calls.add(new ActionCall(kind, delay, message, call.pos(), null,
+                message == null ? messageExpression : null, delayExpression, List.of()));
         }
         return new ActionCall.ActionSpec(calls, action.pos());
     }
 
-    /** 第一个参数必须是 Duration 字面量或编译期可折叠的 {@code const val} Duration：{@code now}、{@code 0s}、{@code 30s}、{@code 1h} 等。 */
-    private long delayOf(Nodes.Expr argument, String method) {
-        if (argument instanceof Nodes.DurationLit literal) return literal.millis();
-        if (argument instanceof Nodes.Name name && name.name().equals("now")) return 0L;
-        Type type = typeOf(argument);
-        if (type == Type.DURATION) {
-            Value folded = tryFoldConst(argument);
-            if (folded instanceof Value.DurationValue duration) {
-                if (duration.millis() < 0L) {
-                    throw new DiagnosticException(scriptId, argument.pos(), Diagnostic.Kind.TYPE,
-                        "The delay of " + method + " cannot be negative");
-                }
-                return duration.millis();
-            }
+    private boolean foldConstBoolean(Nodes.Expr expr, String owner) {
+        Type type = typeOf(expr);
+        if (type != Type.BOOLEAN) {
+            throw new DiagnosticException(scriptId, expr.pos(), Diagnostic.Kind.TYPE,
+                owner + " expects a Boolean literal or const val Boolean but found " + type.label());
         }
-        throw new DiagnosticException(scriptId, argument.pos(), Diagnostic.Kind.TYPE,
-            "The first argument of " + method
-                + " must be a duration literal or const val Duration (now, 0s, 1s, 1m, 1h or 1d)");
+        Value folded = tryFoldConst(expr);
+        if (folded instanceof Value.BooleanValue bool) return bool.value();
+        throw new DiagnosticException(scriptId, expr.pos(), Diagnostic.Kind.TYPE,
+            owner + " must be a compile-time Boolean constant");
     }
 
     private String foldConstString(Nodes.Expr expr, String owner) {
@@ -430,13 +498,26 @@ public final class Checker {
             return true;
         }
         if (expr instanceof Nodes.Name name) {
-            if (name.name().equals("now")) return true;
+            if (name.name().equals("now") || WEEKDAYS.contains(name.name())) return true;
             if (RUNTIME_GLOBALS.contains(name.name())) return false;
             return constValues.containsKey(name.name());
         }
         if (expr instanceof Nodes.Property property) return isPureConst(property.target());
         if (expr instanceof Nodes.Unary unary) return isPureConst(unary.operand());
         if (expr instanceof Nodes.Binary binary) return isPureConst(binary.left()) && isPureConst(binary.right());
+        if (expr instanceof Nodes.Ternary ternary) {
+            return isPureConst(ternary.condition()) && isPureConst(ternary.thenExpr()) && isPureConst(ternary.elseExpr());
+        }
+        if (expr instanceof Nodes.InRange range) {
+            return isPureConst(range.value()) && isPureConst(range.start()) && isPureConst(range.end());
+        }
+        if (expr instanceof Nodes.InSet set) {
+            if (!isPureConst(set.value())) return false;
+            for (Nodes.Expr element : set.elements()) {
+                if (!isPureConst(element)) return false;
+            }
+            return true;
+        }
         if (expr instanceof Nodes.FunctionCall call) {
             for (Nodes.Expr arg : call.args()) {
                 if (!isPureConst(arg)) return false;
@@ -491,17 +572,161 @@ public final class Checker {
             return Type.BOOLEAN;
         }
         if (expression instanceof Nodes.Binary binary) return typeOfBinary(binary);
+        if (expression instanceof Nodes.Ternary ternary) return typeOfTernary(ternary);
+        if (expression instanceof Nodes.InRange range) return typeOfInRange(range);
+        if (expression instanceof Nodes.InSet set) return typeOfInSet(set);
+        if (expression instanceof Nodes.BlockExpr block) return typeOfBlockExpr(block);
         throw new DiagnosticException(scriptId, expression.pos(), Diagnostic.Kind.TYPE,
             "Unsupported expression");
     }
 
+    private Type typeOfTernary(Nodes.Ternary ternary) {
+        checkBooleanGuard(ternary.condition());
+        Type thenType = typeOf(ternary.thenExpr());
+        Type elseType = typeOf(ternary.elseExpr());
+        if (thenType == elseType) return thenType;
+        if (isNumeric(thenType) && isNumeric(elseType)) {
+            return (thenType == Type.DECIMAL || elseType == Type.DECIMAL) ? Type.DECIMAL : Type.INTEGER;
+        }
+        throw new DiagnosticException(scriptId, ternary.pos(), Diagnostic.Kind.TYPE,
+            "Ternary branches must have compatible types, but found "
+                + thenType.label() + " and " + elseType.label());
+    }
+
+    private Type typeOfInRange(Nodes.InRange range) {
+        Type value = typeOf(range.value());
+        Type start = typeOf(range.start());
+        Type end = typeOf(range.end());
+        if (isNumeric(value) && isNumeric(start) && isNumeric(end)) return Type.BOOLEAN;
+        if (value == start && start == end
+            && (value == Type.DATE || value == Type.TIME || value == Type.DURATION)) {
+            return Type.BOOLEAN;
+        }
+        throw new DiagnosticException(scriptId, range.pos(), Diagnostic.Kind.TYPE,
+            "Range 'in start..end' expects compatible Integer, Decimal, Duration, Date or Time types, but found "
+                + value.label() + ", " + start.label() + " and " + end.label());
+    }
+
+    private Type typeOfInSet(Nodes.InSet set) {
+        Type value = typeOf(set.value());
+        if (value == Type.LIFECYCLE) {
+            throw new DiagnosticException(scriptId, set.pos(), Diagnostic.Kind.TYPE,
+                "Operator 'in { ... }' is not available for " + value.label());
+        }
+        for (Nodes.Expr element : set.elements()) {
+            Type elemType = typeOf(element);
+            if (elemType != value && !(isNumeric(value) && isNumeric(elemType))) {
+                throw new DiagnosticException(scriptId, element.pos(), Diagnostic.Kind.TYPE,
+                    "Set element of type " + elemType.label() + " is not compatible with " + value.label());
+            }
+        }
+        return Type.BOOLEAN;
+    }
+
+    private Type typeOfBlockExpr(Nodes.BlockExpr block) {
+        boolean returns = checkCondStatements(block.statements());
+        if (!returns) {
+            throw new DiagnosticException(scriptId, block.pos(), Diagnostic.Kind.TYPE,
+                "cond block must return a Boolean on all paths");
+        }
+        return Type.BOOLEAN;
+    }
+
+    private boolean checkCondStatements(List<Nodes.CondStmt> statements) {
+        localScopes.add(new LinkedHashMap<>());
+        localConsts.add(new HashSet<>());
+        try {
+            boolean returned = false;
+            for (Nodes.CondStmt stmt : statements) {
+                if (stmt instanceof Nodes.CondVar varDecl) {
+                    if (varDecl.mode().equals("storage")) {
+                        throw new DiagnosticException(scriptId, varDecl.pos(), Diagnostic.Kind.TYPE,
+                            "storage val is not allowed inside cond blocks");
+                    }
+                    if (RESERVED_NAMES.contains(varDecl.name()) || variables.containsKey(varDecl.name())
+                        || lookupLocalType(varDecl.name()) != null) {
+                        throw new DiagnosticException(scriptId, varDecl.pos(), Diagnostic.Kind.TYPE,
+                            "Duplicate or reserved local variable: " + varDecl.name());
+                    }
+                    Type type = typeOf(varDecl.value());
+                    if (type == Type.LIFECYCLE) {
+                        throw new DiagnosticException(scriptId, varDecl.pos(), Diagnostic.Kind.TYPE,
+                            "Unsupported variable value type: " + type.label());
+                    }
+                    localScopes.get(localScopes.size() - 1).put(varDecl.name(), type);
+                    if (varDecl.mode().equals("const")) {
+                        localConsts.get(localConsts.size() - 1).add(varDecl.name());
+                    }
+                } else if (stmt instanceof Nodes.CondAssign assign) {
+                    Type expected = lookupLocalType(assign.name());
+                    if (expected == null) {
+                        if (variables.containsKey(assign.name())) {
+                            throw new DiagnosticException(scriptId, assign.pos(), Diagnostic.Kind.TYPE,
+                                "cond blocks cannot mutate script variable '" + assign.name() + "'");
+                        }
+                        throw new DiagnosticException(scriptId, assign.pos(), Diagnostic.Kind.TYPE,
+                            "Unknown variable: " + assign.name());
+                    }
+                    if (isLocalConst(assign.name())) {
+                        throw new DiagnosticException(scriptId, assign.pos(), Diagnostic.Kind.TYPE,
+                            "Cannot assign to const val: " + assign.name());
+                    }
+                    Type actual = typeOf(assign.value());
+                    if (actual != expected) {
+                        throw new DiagnosticException(scriptId, assign.pos(), Diagnostic.Kind.TYPE,
+                            "Cannot assign " + actual.label() + " to variable '" + assign.name()
+                                + "' of type " + expected.label());
+                    }
+                } else if (stmt instanceof Nodes.CondReturn ret) {
+                    Type retType = typeOf(ret.value());
+                    if (retType != Type.BOOLEAN) {
+                        throw new DiagnosticException(scriptId, ret.pos(), Diagnostic.Kind.TYPE,
+                            "cond block return value must be Boolean but found " + retType.label());
+                    }
+                    returned = true;
+                } else if (stmt instanceof Nodes.CondIf condIf) {
+                    checkBooleanGuard(condIf.guard());
+                    boolean thenReturns = checkCondStatements(condIf.thenBranch());
+                    boolean elseReturns = !condIf.elseBranch().isEmpty() && checkCondStatements(condIf.elseBranch());
+                    if (thenReturns && elseReturns) returned = true;
+                }
+            }
+            return returned;
+        } finally {
+            localScopes.remove(localScopes.size() - 1);
+            localConsts.remove(localConsts.size() - 1);
+        }
+    }
+
+    private Type lookupLocalType(String name) {
+        for (int i = localScopes.size() - 1; i >= 0; i--) {
+            Type found = localScopes.get(i).get(name);
+            if (found != null) return found;
+        }
+        return null;
+    }
+
+    private boolean isLocalConst(String name) {
+        for (int i = localConsts.size() - 1; i >= 0; i--) {
+            if (localConsts.get(i).contains(name)) return true;
+        }
+        return false;
+    }
+
     private Type typeOfName(Nodes.Name name) {
+        Type localType = lookupLocalType(name.name());
+        if (localType != null) return localType;
         return switch (name.name()) {
             case "empty" -> Type.BOOLEAN;
             case "onlines" -> Type.INTEGER;
             case "date" -> Type.DATE;
             case "time" -> Type.TIME;
             case "now", "idle" -> Type.DURATION;
+            case "MON", "TUE", "WED", "THU", "FRI", "SAT", "SUN" -> Type.INTEGER;
+            case "backup" -> throw new DiagnosticException(scriptId, name.pos(), Diagnostic.Kind.TYPE,
+                "Use backup.running, backup.sinceLast, backup.lastResult or backup.failStreak");
+            case "server" -> throw new DiagnosticException(scriptId, name.pos(), Diagnostic.Kind.TYPE,
+                "Use server.uptime");
             default -> {
                 Type variableType = variableTypes.get(name.name());
                 if (variableType != null) yield variableType;
@@ -516,6 +741,24 @@ public final class Checker {
     }
 
     private Type typeOfProperty(Nodes.Property property) {
+        if (property.target() instanceof Nodes.Name namespace) {
+            if (namespace.name().equals("backup")) {
+                return switch (property.name()) {
+                    case "running" -> Type.BOOLEAN;
+                    case "sinceLast" -> Type.DURATION;
+                    case "lastResult" -> Type.STRING;
+                    case "failStreak" -> Type.INTEGER;
+                    default -> throw new DiagnosticException(scriptId, property.pos(), Diagnostic.Kind.TYPE,
+                        "Unknown property: backup." + property.name()
+                            + " (expected running, sinceLast, lastResult or failStreak)");
+                };
+            }
+            if (namespace.name().equals("server")) {
+                if (property.name().equals("uptime")) return Type.DURATION;
+                throw new DiagnosticException(scriptId, property.pos(), Diagnostic.Kind.TYPE,
+                    "Unknown property: server." + property.name() + " (expected uptime)");
+            }
+        }
         Type target = typeOf(property.target());
         if (target == Type.DURATION
             && Set.of("second", "minute", "hour", "day", "week", "month", "year").contains(property.name())) {
@@ -535,9 +778,10 @@ public final class Checker {
         if (target == Type.DATE) {
             return switch (property.name()) {
                 case "year", "month", "day", "weekday", "century" -> Type.INTEGER;
+                case "isWeekend" -> Type.BOOLEAN;
                 default -> throw new DiagnosticException(scriptId, property.pos(), Diagnostic.Kind.TYPE,
                     "Unknown property: " + receiver + "." + property.name()
-                        + " (expected year, month, day, weekday or century)");
+                        + " (expected year, month, day, weekday, century or isWeekend)");
             };
         }
         throw new DiagnosticException(scriptId, property.pos(), Diagnostic.Kind.TYPE,
@@ -791,7 +1035,13 @@ public final class Checker {
 
     // ------------------------------------------------------------------ 遍历辅助
 
-    private boolean mentionsName(Nodes.Expr expression, String name) {
+    private static boolean usesServerState(Nodes.Expr expression) {
+        return mentionsName(expression, "empty")
+            || mentionsName(expression, "onlines")
+            || mentionsName(expression, "idle");
+    }
+
+    private static boolean mentionsName(Nodes.Expr expression, String name) {
         if (expression instanceof Nodes.Name candidate) return candidate.name().equals(name);
         if (expression instanceof Nodes.Property property) return mentionsName(property.target(), name);
         if (expression instanceof Nodes.CallExpr call) {
@@ -810,6 +1060,42 @@ public final class Checker {
         if (expression instanceof Nodes.Unary unary) return mentionsName(unary.operand(), name);
         if (expression instanceof Nodes.Binary binary) {
             return mentionsName(binary.left(), name) || mentionsName(binary.right(), name);
+        }
+        if (expression instanceof Nodes.Ternary ternary) {
+            return mentionsName(ternary.condition(), name)
+                || mentionsName(ternary.thenExpr(), name)
+                || mentionsName(ternary.elseExpr(), name);
+        }
+        if (expression instanceof Nodes.InRange range) {
+            return mentionsName(range.value(), name)
+                || mentionsName(range.start(), name)
+                || mentionsName(range.end(), name);
+        }
+        if (expression instanceof Nodes.InSet set) {
+            if (mentionsName(set.value(), name)) return true;
+            for (Nodes.Expr element : set.elements()) {
+                if (mentionsName(element, name)) return true;
+            }
+            return false;
+        }
+        if (expression instanceof Nodes.BlockExpr block) {
+            return mentionsNameInCondStmts(block.statements(), name);
+        }
+        return false;
+    }
+
+    private static boolean mentionsNameInCondStmts(List<Nodes.CondStmt> statements, String name) {
+        for (Nodes.CondStmt stmt : statements) {
+            if (stmt instanceof Nodes.CondVar varDecl && mentionsName(varDecl.value(), name)) return true;
+            if (stmt instanceof Nodes.CondAssign assign && mentionsName(assign.value(), name)) return true;
+            if (stmt instanceof Nodes.CondReturn ret && mentionsName(ret.value(), name)) return true;
+            if (stmt instanceof Nodes.CondIf condIf) {
+                if (mentionsName(condIf.guard(), name)
+                    || mentionsNameInCondStmts(condIf.thenBranch(), name)
+                    || mentionsNameInCondStmts(condIf.elseBranch(), name)) {
+                    return true;
+                }
+            }
         }
         return false;
     }
@@ -830,6 +1116,25 @@ public final class Checker {
         if (expression instanceof Nodes.Binary binary
             && (binary.op().equals("&&") || binary.op().equals("||"))) {
             return mentionsTimeIs(binary.left(), positive) || mentionsTimeIs(binary.right(), positive);
+        }
+        if (expression instanceof Nodes.Ternary ternary) {
+            return mentionsTimeIs(ternary.thenExpr(), positive) || mentionsTimeIs(ternary.elseExpr(), positive);
+        }
+        if (expression instanceof Nodes.BlockExpr block) {
+            return mentionsTimeIsInCondStmts(block.statements(), positive);
+        }
+        return false;
+    }
+
+    private boolean mentionsTimeIsInCondStmts(List<Nodes.CondStmt> statements, boolean positive) {
+        for (Nodes.CondStmt stmt : statements) {
+            if (stmt instanceof Nodes.CondReturn ret && mentionsTimeIs(ret.value(), positive)) return true;
+            if (stmt instanceof Nodes.CondIf condIf) {
+                if (mentionsTimeIsInCondStmts(condIf.thenBranch(), positive)
+                    || mentionsTimeIsInCondStmts(condIf.elseBranch(), positive)) {
+                    return true;
+                }
+            }
         }
         return false;
     }

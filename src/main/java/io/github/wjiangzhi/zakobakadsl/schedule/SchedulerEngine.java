@@ -60,6 +60,10 @@ public final class SchedulerEngine implements AutoCloseable {
     private static final String CONDITION_PREFIX = "cond|";
     private static final String INTERVAL_PREFIX = "int|";
     private static final String ACTION_PREFIX = "action|";
+    private static final String COOLDOWN_PREFIX = "cd|";
+    private static final String LAST_BACKUP_KEY = "meta|lastBackupCompleted";
+    private static final String LAST_BACKUP_RESULT_KEY = "meta|lastBackupResult";
+    private static final String BACKUP_FAIL_STREAK_KEY = "meta|backupFailStreak";
     private static final long STATE_FLUSH_MILLIS = 5_000L;
 
     private AdslConfig config;
@@ -77,6 +81,8 @@ public final class SchedulerEngine implements AutoCloseable {
     private final Map<String, CompiledScript> pendingVariables = new HashMap<>();
 
     private final Map<String, String> firedConditions = new HashMap<>();
+    private final Map<String, Long> lastCooldownAt = new HashMap<>();
+    private final Map<String, Instant> conditionTrueSince = new HashMap<>();
     private final List<CronRule> cronRules = new ArrayList<>();
     private final List<IntervalRule> intervalRules = new ArrayList<>();
     private final List<LifecycleRule> lifecycleRules = new ArrayList<>();
@@ -90,6 +96,11 @@ public final class SchedulerEngine implements AutoCloseable {
     private ServerState latestState = ServerState.unavailable();
     private boolean closed;
     private boolean restoredActions;
+    private boolean loadedLastBackup;
+    private int activeBackups;
+    private Instant lastBackupCompletedAt;
+    private String lastBackupResult = "none";
+    private int backupFailStreak;
     private long nextActionId;
     private boolean startedDispatched;
     private boolean paused;
@@ -143,6 +154,17 @@ public final class SchedulerEngine implements AutoCloseable {
     public synchronized void load(List<CompiledScript> scripts) {
         if (closed) return;
         Instant now = clock.instant();
+        if (!loadedLastBackup) {
+            loadedLastBackup = true;
+            stateStore.get(LAST_BACKUP_KEY).map(SchedulerEngine::parseInstant)
+                .ifPresent(instant -> lastBackupCompletedAt = instant);
+            stateStore.get(LAST_BACKUP_RESULT_KEY)
+                .filter(v -> v.equals("none") || v.equals("completed") || v.equals("failed") || v.equals("cancelled"))
+                .ifPresent(v -> lastBackupResult = v);
+            stateStore.get(BACKUP_FAIL_STREAK_KEY).map(SchedulerEngine::parseLongOrNull)
+                .filter(v -> v >= 0L && v <= Integer.MAX_VALUE)
+                .ifPresent(v -> backupFailStreak = v.intValue());
+        }
         Map<String, Instant> previousIntervals = new HashMap<>();
         for (IntervalRule rule : intervalRules) previousIntervals.put(rule.stateKey, rule.next);
 
@@ -153,6 +175,7 @@ public final class SchedulerEngine implements AutoCloseable {
 
         Set<String> liveConditions = new HashSet<>();
         Set<String> liveIntervals = new HashSet<>();
+        Set<String> liveCooldowns = new HashSet<>();
         Set<String> liveStorageVariables = new HashSet<>();
         Set<String> liveScripts = new HashSet<>();
         for (CompiledScript script : scripts) {
@@ -169,31 +192,41 @@ public final class SchedulerEngine implements AutoCloseable {
                     next[i] = spec.expressions().get(i).next(now, zone);
                 }
                 cronRules.add(new CronRule(script.id(), spec, next));
+                if (spec.cooldownMillis() > 0) liveCooldowns.add(cooldownKey("cron", script.id(), spec.index(), 0));
             }
             for (IntervalSpec spec : script.intervals()) {
                 String key = intervalKey(script.id(), spec.index());
                 liveIntervals.add(key);
                 Instant next = previousIntervals.get(key);
                 if (next == null) next = stateStore.get(key).map(SchedulerEngine::parseInstant).orElse(null);
-                if (next == null) next = now.plusMillis(spec.periodMillis());
+                if (next == null) next = now.plusMillis(spec.initialDelayMillis());
                 intervalRules.add(new IntervalRule(script.id(), spec, key, next));
+                if (spec.cooldownMillis() > 0) liveCooldowns.add(cooldownKey("int", script.id(), spec.index(), 0));
             }
             for (LifecycleSpec spec : script.lifecycles()) {
                 lifecycleRules.add(new LifecycleRule(script.id(), spec));
                 for (ConditionSpec condition : spec.conditions()) {
-                    liveConditions.add(conditionKey(script.id(), spec.index(), condition.index()));
+                    String condKey = conditionKey(script.id(), spec.index(), condition.index());
+                    liveConditions.add(condKey);
+                    if (condition.cooldownMillis() > 0) {
+                        liveCooldowns.add(cooldownKey("cond", script.id(), spec.index(), condition.index()));
+                    }
                 }
             }
             for (EventSpec spec : script.events()) {
                 eventRules.add(new EventRule(script.id(), spec,
                     new ChainGuard(config.guardMaxTriggers(), config.guardWindowSeconds() * 1000L)));
+                if (spec.cooldownMillis() > 0) liveCooldowns.add(cooldownKey("evt", script.id(), spec.index(), 0));
             }
         }
         cancelRemovedScriptDelayedActions(liveScripts);
         stateStore.prune(key -> (!key.startsWith(CONDITION_PREFIX) || liveConditions.contains(key))
-            && (!key.startsWith(INTERVAL_PREFIX) || liveIntervals.contains(key)));
+            && (!key.startsWith(INTERVAL_PREFIX) || liveIntervals.contains(key))
+            && (!key.startsWith(COOLDOWN_PREFIX) || liveCooldowns.contains(key)));
         variableStore.prune(liveStorageVariables::contains);
         firedConditions.keySet().retainAll(liveConditions);
+        conditionTrueSince.keySet().retainAll(liveConditions);
+        lastCooldownAt.keySet().retainAll(liveCooldowns);
         scriptVariables.keySet().retainAll(liveScripts);
         storedVariables.keySet().retainAll(liveScripts);
         pendingVariables.keySet().retainAll(liveScripts);
@@ -246,6 +279,8 @@ public final class SchedulerEngine implements AutoCloseable {
             // 世界已卸载或服务端已停止：暂停派发，避免把动作投递给已经关闭的会话。
             if (!paused) {
                 paused = true;
+                activeBackups = 0;
+                conditionTrueSince.clear();
                 pauseScheduledActions();
                 Log.info("Automation paused: the host session has ended; it resumes with the next session");
             }
@@ -305,16 +340,42 @@ public final class SchedulerEngine implements AutoCloseable {
     /** 宿主发布的备份任务事件（任意线程调用）。 */
     public synchronized void onBackupEvent(BackupEvent event) {
         if (closed || event == null || event.kind() == null || serverState.sessionLost()) return;
+        Instant now = clock.instant();
         ServerEventType type = switch (event.kind()) {
-            case STARTED -> ServerEventType.BACKUP_STARTED;
-            case COMPLETED -> ServerEventType.BACKUP_COMPLETED;
-            case FAILED -> ServerEventType.BACKUP_FAILED;
-            case CANCELLED -> ServerEventType.BACKUP_CANCELLED;
+            case STARTED -> {
+                activeBackups++;
+                yield ServerEventType.BACKUP_STARTED;
+            }
+            case COMPLETED -> {
+                activeBackups = Math.max(0, activeBackups - 1);
+                lastBackupCompletedAt = now;
+                lastBackupResult = "completed";
+                backupFailStreak = 0;
+                stateStore.put(LAST_BACKUP_KEY, Long.toString(now.toEpochMilli()));
+                stateStore.put(LAST_BACKUP_RESULT_KEY, lastBackupResult);
+                stateStore.put(BACKUP_FAIL_STREAK_KEY, "0");
+                yield ServerEventType.BACKUP_COMPLETED;
+            }
+            case FAILED -> {
+                activeBackups = Math.max(0, activeBackups - 1);
+                lastBackupResult = "failed";
+                backupFailStreak++;
+                stateStore.put(LAST_BACKUP_RESULT_KEY, lastBackupResult);
+                stateStore.put(BACKUP_FAIL_STREAK_KEY, Integer.toString(backupFailStreak));
+                yield ServerEventType.BACKUP_FAILED;
+            }
+            case CANCELLED -> {
+                activeBackups = Math.max(0, activeBackups - 1);
+                lastBackupResult = "cancelled";
+                stateStore.put(LAST_BACKUP_RESULT_KEY, lastBackupResult);
+                yield ServerEventType.BACKUP_CANCELLED;
+            }
         };
-        dispatchEvent(type, clock.instant());
+        dispatchEvent(type, now);
     }
 
     private void dispatchCron(Instant now) {
+        ServerState snapshot = latestState;
         for (CronRule rule : cronRules) {
             boolean due = false;
             for (int i = 0; i < rule.next.length; i++) {
@@ -324,13 +385,20 @@ public final class SchedulerEngine implements AutoCloseable {
                 // 以当前时刻为基准重新计算，错过的多次命中合并为一次回补。
                 rule.next[i] = rule.spec.expressions().get(i).next(now, zone);
             }
-            if (due) {
-                fire(rule.spec.action(), "cron " + rule.scriptId + "#" + rule.spec.index(), rule.scriptId);
+            if (!due) continue;
+            if (rule.spec.guard() != null && !evalGuard(rule.spec.guard(), rule.spec.usesServerState(),
+                snapshot, now, rule.scriptId, rule.spec.pos(), "Cron guard")) {
+                continue;
             }
+            String cdKey = cooldownKey("cron", rule.scriptId, rule.spec.index(), 0);
+            if (isCoolingDown(cdKey, rule.spec.cooldownMillis(), now)) continue;
+            recordCooldown(cdKey, rule.spec.cooldownMillis(), now);
+            fire(rule.spec.action(), "cron " + rule.scriptId + "#" + rule.spec.index(), rule.scriptId);
         }
     }
 
     private void dispatchInterval(Instant now) {
+        ServerState snapshot = latestState;
         for (IntervalRule rule : intervalRules) {
             Instant scheduled = rule.next;
             if (scheduled == null || now.isBefore(scheduled)) continue;
@@ -340,6 +408,13 @@ public final class SchedulerEngine implements AutoCloseable {
             // 卡顿或停机期间错过多个周期时只回补一次，下一次从现在起算。
             rule.next = missed > 1 ? now.plusMillis(period) : scheduled.plusMillis(period);
             stateStore.put(rule.stateKey, Long.toString(rule.next.toEpochMilli()));
+            if (rule.spec.guard() != null && !evalGuard(rule.spec.guard(), rule.spec.usesServerState(),
+                snapshot, now, rule.scriptId, rule.spec.pos(), "Interval guard")) {
+                continue;
+            }
+            String cdKey = cooldownKey("int", rule.scriptId, rule.spec.index(), 0);
+            if (isCoolingDown(cdKey, rule.spec.cooldownMillis(), now)) continue;
+            recordCooldown(cdKey, rule.spec.cooldownMillis(), now);
             fire(rule.spec.action(), "interval " + rule.scriptId + "#" + rule.spec.index(), rule.scriptId);
         }
     }
@@ -355,6 +430,7 @@ public final class SchedulerEngine implements AutoCloseable {
                 if (condition.chain() != null && selectedChains.contains(condition.chain())) continue;
                 String key = conditionKey(rule.scriptId, rule.spec.index(), condition.index());
                 if (condition.usesServerState() && (snapshot == null || !snapshot.available())) {
+                    conditionTrueSince.remove(key);
                     noteStateUnavailable();
                     continue;
                 }
@@ -362,8 +438,7 @@ public final class SchedulerEngine implements AutoCloseable {
                     || (rule.spec.periodMillis() >= 0 && stateStore.get(key).filter(period::equals).isPresent()));
                 // 回补只作用于 time.is(...)，且仅在当前生命周期内、条件从未触发时发生。
                 boolean catchUp = config.catchUp() && condition.once() && !alreadyFired && condition.timeIsCondition();
-                EvalContext context = EvalContext.of(now, zone, snapshot, catchUp, idleMillis(now, snapshot),
-                    scriptVariables.getOrDefault(rule.scriptId, Map.of()));
+                EvalContext context = evalContext(now, snapshot, catchUp, rule.scriptId);
                 if (catchUp) {
                     Instant start = periodStart(rule.spec, moment);
                     context = context.withCatchUpTarget(second -> targetWithinPeriod(second, moment, start));
@@ -372,6 +447,7 @@ public final class SchedulerEngine implements AutoCloseable {
                 try {
                     matched = evaluator.test(condition.guard(), context);
                 } catch (RuntimeException failure) {
+                    conditionTrueSince.remove(key);
                     String detail = failure.getMessage();
                     String summary = detail == null || detail.isBlank()
                         ? failure.getClass().getSimpleName()
@@ -380,13 +456,29 @@ public final class SchedulerEngine implements AutoCloseable {
                         condition.pos(), summary);
                     continue;
                 }
-                if (!matched) continue;
+                if (!matched) {
+                    conditionTrueSince.remove(key);
+                    continue;
+                }
+                if (condition.sustainMillis() > 0) {
+                    Instant since = conditionTrueSince.get(key);
+                    if (since == null || now.isBefore(since)) {
+                        conditionTrueSince.put(key, now);
+                        since = now;
+                    }
+                    if (now.toEpochMilli() - since.toEpochMilli() < condition.sustainMillis()) {
+                        continue;
+                    }
+                }
                 if (condition.chain() != null) selectedChains.add(condition.chain());
                 if (alreadyFired) continue;
+                String cdKey = cooldownKey("cond", rule.scriptId, rule.spec.index(), condition.index());
+                if (isCoolingDown(cdKey, condition.cooldownMillis(), now)) continue;
                 if (condition.once()) {
                     firedConditions.put(key, period);
                     if (rule.spec.periodMillis() >= 0) stateStore.put(key, period);
                 }
+                recordCooldown(cdKey, condition.cooldownMillis(), now);
                 fire(condition.action(), "lifecycle " + (rule.spec.periodMillis() < 0 ? "server-run" : rule.spec.kind() == null ? rule.spec.periodMillis() + "ms" : rule.spec.kind().literal()) + " (" + key + ")",
                     rule.scriptId, mentionsPositiveEmptyOrIdle(condition.guard(), true));
             }
@@ -404,6 +496,29 @@ public final class SchedulerEngine implements AutoCloseable {
         if (expr instanceof Nodes.Binary binary) {
             return mentionsPositiveEmptyOrIdle(binary.left(), positive)
                 || mentionsPositiveEmptyOrIdle(binary.right(), positive);
+        }
+        if (expr instanceof Nodes.Ternary ternary) {
+            return mentionsPositiveEmptyOrIdle(ternary.thenExpr(), positive)
+                || mentionsPositiveEmptyOrIdle(ternary.elseExpr(), positive);
+        }
+        if (expr instanceof Nodes.BlockExpr block) {
+            for (Nodes.CondStmt stmt : block.statements()) {
+                if (stmt instanceof Nodes.CondReturn ret && mentionsPositiveEmptyOrIdle(ret.value(), positive)) {
+                    return true;
+                }
+                if (stmt instanceof Nodes.CondIf condIf) {
+                    for (Nodes.CondStmt s : condIf.thenBranch()) {
+                        if (s instanceof Nodes.CondReturn ret && mentionsPositiveEmptyOrIdle(ret.value(), positive)) {
+                            return true;
+                        }
+                    }
+                    for (Nodes.CondStmt s : condIf.elseBranch()) {
+                        if (s instanceof Nodes.CondReturn ret && mentionsPositiveEmptyOrIdle(ret.value(), positive)) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
         return false;
     }
@@ -523,8 +638,7 @@ public final class SchedulerEngine implements AutoCloseable {
         Map<String, Value> values = scriptVariables.get(scriptId);
         if (values == null || !values.containsKey(call.variable())) throw new IllegalStateException("Variable is unavailable: " + call.variable());
         Instant now = clock.instant();
-        ServerState state = latestState;
-        Value value = evaluator.eval(call.expression(), EvalContext.of(now, zone, state, false, idleMillis(now, state), values));
+        Value value = evaluator.eval(call.expression(), evalContext(now, latestState, false, scriptId));
         validateVariable(value);
         values.put(call.variable(), value);
         if (storedVariables.getOrDefault(scriptId, Set.of()).contains(call.variable()))
@@ -589,27 +703,12 @@ public final class SchedulerEngine implements AutoCloseable {
         for (EventRule rule : eventRules) {
             if (!rule.spec.events().contains(type)) continue;
             if (rule.suspended) continue;
-            if (rule.spec.guard() != null) {
-                if (rule.spec.usesServerState() && (snapshot == null || !snapshot.available())) {
-                    noteStateUnavailable();
-                    continue;
-                }
-                EvalContext context = EvalContext.of(now, zone, snapshot, false, idleMillis(now, snapshot),
-                    scriptVariables.getOrDefault(rule.scriptId, Map.of()));
-                boolean matched;
-                try {
-                    matched = evaluator.test(rule.spec.guard(), context);
-                } catch (RuntimeException failure) {
-                    String detail = failure.getMessage();
-                    String summary = detail == null || detail.isBlank()
-                        ? failure.getClass().getSimpleName()
-                        : failure.getClass().getSimpleName() + ": " + detail;
-                    Log.warn("Event guard evaluation failed in {0} at {1}: {2}", rule.scriptId,
-                        rule.spec.pos(), summary);
-                    continue;
-                }
-                if (!matched) continue;
+            if (rule.spec.guard() != null && !evalGuard(rule.spec.guard(), rule.spec.usesServerState(),
+                snapshot, now, rule.scriptId, rule.spec.pos(), "Event guard")) {
+                continue;
             }
+            String cdKey = cooldownKey("evt", rule.scriptId, rule.spec.index(), 0);
+            if (isCoolingDown(cdKey, rule.spec.cooldownMillis(), now)) continue;
             if (rule.guard.exceeded(now)) {
                 if (!rule.warned) {
                     rule.warned = true;
@@ -626,8 +725,72 @@ public final class SchedulerEngine implements AutoCloseable {
                 rule.warned = false;
             }
             rule.guard.record(now);
+            recordCooldown(cdKey, rule.spec.cooldownMillis(), now);
             fire(rule.spec.action(), "event " + type.literal() + " (" + rule.scriptId + "#" + rule.spec.index() + ")",
                 rule.scriptId, type == ServerEventType.SERVER_EMPTY);
+        }
+    }
+
+    private boolean evalGuard(Nodes.Expr guard, boolean usesState, ServerState snapshot, Instant now,
+                              String scriptId, Pos pos, String label) {
+        if (usesState && (snapshot == null || !snapshot.available())) {
+            noteStateUnavailable();
+            return false;
+        }
+        try {
+            return evaluator.test(guard, evalContext(now, snapshot, false, scriptId));
+        } catch (RuntimeException failure) {
+            String detail = failure.getMessage();
+            String summary = detail == null || detail.isBlank()
+                ? failure.getClass().getSimpleName()
+                : failure.getClass().getSimpleName() + ": " + detail;
+            Log.warn("{0} evaluation failed in {1} at {2}: {3}", label, scriptId, pos, summary);
+            return false;
+        }
+    }
+
+    private EvalContext evalContext(Instant now, ServerState snapshot, boolean catchUp, String scriptId) {
+        Long sinceLast = lastBackupCompletedAt == null ? null
+            : Math.max(0L, now.toEpochMilli() - lastBackupCompletedAt.toEpochMilli());
+        long uptime = Math.max(0L, now.toEpochMilli() - runStart.toEpochMilli());
+        return EvalContext.of(now, zone, snapshot, catchUp, idleMillis(now, snapshot),
+                scriptVariables.getOrDefault(scriptId, Map.of()))
+            .withRuntimeState(activeBackups > 0, sinceLast, uptime, lastBackupResult, backupFailStreak);
+    }
+
+    private boolean isCoolingDown(String key, long cooldownMillis, Instant now) {
+        if (cooldownMillis <= 0L) return false;
+        Long last = lastCooldownAt.get(key);
+        if (last == null) {
+            last = stateStore.get(key).map(SchedulerEngine::parseLongOrNull).orElse(null);
+            if (last != null) lastCooldownAt.put(key, last);
+        }
+        if (last == null) return false;
+        long elapsed = now.toEpochMilli() - last;
+        if (elapsed < 0L) {
+            lastCooldownAt.remove(key);
+            stateStore.remove(key);
+            return false;
+        }
+        return elapsed < cooldownMillis;
+    }
+
+    private void recordCooldown(String key, long cooldownMillis, Instant now) {
+        if (cooldownMillis <= 0L) return;
+        long epoch = now.toEpochMilli();
+        lastCooldownAt.put(key, epoch);
+        stateStore.put(key, Long.toString(epoch));
+    }
+
+    private static String cooldownKey(String kind, String scriptId, int blockIndex, int subIndex) {
+        return COOLDOWN_PREFIX + kind + "|" + scriptId + "|" + blockIndex + "|" + subIndex;
+    }
+
+    private static Long parseLongOrNull(String text) {
+        try {
+            return Long.parseLong(text.trim());
+        } catch (NumberFormatException invalid) {
+            return null;
         }
     }
 
@@ -662,24 +825,47 @@ public final class SchedulerEngine implements AutoCloseable {
 
     private void fire(ActionCall.ActionSpec action, String cause, String scriptId, boolean cancelOnNonEmpty) {
         if (action == null || action.isEmpty()) return;
-        Instant now = clock.instant();
-        for (ActionCall call : action.calls()) {
+        dispatchCalls(action.calls(), cause, scriptId, cancelOnNonEmpty, clock.instant());
+    }
+
+    private void dispatchCalls(List<ActionCall> calls, String cause, String scriptId, boolean cancelOnNonEmpty,
+                               Instant now) {
+        ServerState snapshot = latestState;
+        for (ActionCall call : calls) {
+            if (call.kind() == ActionKind.IF) {
+                for (ActionCall.ActionBranch branch : call.branches()) {
+                    if (branch.guard() == null || evalGuard(branch.guard(), branch.usesServerState(),
+                        snapshot, now, scriptId, call.pos(), "Action if guard")) {
+                        dispatchCalls(branch.calls(), cause, scriptId, cancelOnNonEmpty, now);
+                        break;
+                    }
+                }
+                continue;
+            }
             if (call.kind() == ActionKind.ASSIGN) {
                 execute(call, cause, scriptId);
                 continue;
             }
             try {
+                long delayMillis = call.delayExpression() != null
+                    ? evalDelay(call.delayExpression(), now, scriptId)
+                    : call.delayMillis();
+                if (delayMillis == 0L && (call.kind() == ActionKind.CANCEL_PENDING
+                    || call.kind() == ActionKind.CANCEL_ALL_PENDING)) {
+                    execute(call, cause, scriptId);
+                    continue;
+                }
                 String message = messageFor(call, scriptId);
-                ActionCall resolved = new ActionCall(call.kind(), call.delayMillis(), message, call.pos());
-                long dueMillis = now.plusMillis(call.delayMillis()).toEpochMilli();
+                ActionCall resolved = new ActionCall(call.kind(), delayMillis, message, call.pos());
+                long dueMillis = now.plusMillis(delayMillis).toEpochMilli();
                 Instant dueAt = Instant.ofEpochMilli(dueMillis);
-                if (call.delayMillis() == 0 || !config.persistenceEnabled()) {
-                    ScheduledEntry entry = call.delayMillis() > 0
+                if (delayMillis == 0 || !config.persistenceEnabled()) {
+                    ScheduledEntry entry = delayMillis > 0
                         ? new ScheduledEntry(null, scriptId, cause, call.kind(), dueAt, cancelOnNonEmpty,
                             () -> execute(resolved, cause, scriptId))
                         : null;
                     if (entry != null) scheduledActions.add(entry);
-                    DelayedExecutor.Handle handle = delayed.scheduleCancellable(call.delayMillis(), () -> {
+                    DelayedExecutor.Handle handle = delayed.scheduleCancellable(delayMillis, () -> {
                         if (entry != null && !completeEntry(entry)) return;
                         execute(resolved, cause, scriptId);
                     });
@@ -696,11 +882,11 @@ public final class SchedulerEngine implements AutoCloseable {
                 }
                 String key = persistPendingAction(dueMillis, call.kind(), cause, message);
                 ScheduledEntry entry = new ScheduledEntry(key, scriptId, cause, call.kind(), dueAt, cancelOnNonEmpty,
-                    () -> executePending(key, resolved, cause));
+                    () -> executePending(key, resolved, cause, scriptId));
                 scheduledActions.add(entry);
-                DelayedExecutor.Handle handle = delayed.scheduleCancellable(call.delayMillis(), () -> {
+                DelayedExecutor.Handle handle = delayed.scheduleCancellable(delayMillis, () -> {
                     if (!completeEntry(entry)) return;
-                    executePending(key, resolved, cause);
+                    executePending(key, resolved, cause, scriptId);
                 });
                 entry.handle = handle;
                 if (!handle.accepted()) {
@@ -712,6 +898,17 @@ public final class SchedulerEngine implements AutoCloseable {
                 Log.error("Unable to queue action (" + cause + ")", failure);
             }
         }
+    }
+
+    private long evalDelay(Nodes.Expr expression, Instant now, String scriptId) {
+        Value value = evaluator.eval(expression, evalContext(now, latestState, false, scriptId));
+        if (!(value instanceof Value.DurationValue duration)) {
+            throw new IllegalArgumentException("Action delay must evaluate to a Duration");
+        }
+        if (duration.millis() < 0L) {
+            throw new IllegalArgumentException("Action delay cannot be negative");
+        }
+        return duration.millis();
     }
 
     private synchronized boolean completeEntry(ScheduledEntry entry) {
@@ -819,11 +1016,11 @@ public final class SchedulerEngine implements AutoCloseable {
                                  Instant dueAt) {
         ActionCall call = new ActionCall(kind, delayMillis, message, Pos.NONE);
         ScheduledEntry entry = new ScheduledEntry(key, "", cause, kind, dueAt, false,
-            () -> executePending(key, call, cause));
+            () -> executePending(key, call, cause, ""));
         scheduledActions.add(entry);
         DelayedExecutor.Handle handle = delayed.scheduleCancellable(delayMillis, () -> {
             if (!completeEntry(entry)) return;
-            executePending(key, call, cause);
+            executePending(key, call, cause, "");
         });
         entry.handle = handle;
         if (!handle.accepted()) {
@@ -845,16 +1042,16 @@ public final class SchedulerEngine implements AutoCloseable {
         }
     }
 
-    private synchronized void executePending(String key, ActionCall call, String cause) {
+    private synchronized void executePending(String key, ActionCall call, String cause, String scriptId) {
         if (closed) return;
         if (paused || serverState.sessionLost()) {
             if (deferredKeys.add(key)) {
-                deferredActions.add(() -> executePending(key, call, cause));
+                deferredActions.add(() -> executePending(key, call, cause, scriptId));
             }
             return;
         }
         deferredKeys.remove(key);
-        executeNow(call, cause, "");
+        executeNow(call, cause, scriptId);
         stateStore.remove(key);
     }
 
@@ -868,7 +1065,7 @@ public final class SchedulerEngine implements AutoCloseable {
                     String message = messageFor(call, scriptId);
                     String key = persistPendingAction(clock.instant().toEpochMilli(), call.kind(), cause, message);
                     ActionCall resolved = new ActionCall(call.kind(), 0L, message, call.pos());
-                    deferredActions.add(() -> executePending(key, resolved, cause));
+                    deferredActions.add(() -> executePending(key, resolved, cause, scriptId));
                 } catch (RuntimeException failure) {
                     Log.error("Unable to defer action (" + cause + ")", failure);
                 }
@@ -884,11 +1081,14 @@ public final class SchedulerEngine implements AutoCloseable {
         try {
             switch (call.kind()) {
                 case ASSIGN -> assign(scriptId, call);
+                case IF -> {}
                 case SEND_ADMINS -> actions.sendAdmins(prefix(messageFor(call, scriptId)), cause);
                 case SEND_PLAYERS -> actions.sendPlayers(prefix(messageFor(call, scriptId)), cause);
                 case COMMIT -> actions.commit(cause);
                 case CANCEL -> actions.cancelLatest(cause);
                 case CANCEL_ALL -> actions.cancelAll(cause);
+                case CANCEL_PENDING -> cancelPendingActions(scriptId, cause);
+                case CANCEL_ALL_PENDING -> cancelPendingActions(null, cause);
             }
         } catch (RuntimeException | LinkageError failure) {
             // 单个 Java 方法失败不会停止调度引擎。
@@ -896,12 +1096,32 @@ public final class SchedulerEngine implements AutoCloseable {
         }
     }
 
+    private void cancelPendingActions(String targetScriptId, String cause) {
+        int cancelled = 0;
+        var it = scheduledActions.iterator();
+        while (it.hasNext()) {
+            ScheduledEntry entry = it.next();
+            if (targetScriptId != null && !targetScriptId.equals(entry.scriptId)) {
+                continue;
+            }
+            entry.cancelled = true;
+            if (entry.handle != null) entry.handle.cancel();
+            if (entry.key != null) {
+                stateStore.remove(entry.key);
+                deferredKeys.remove(entry.key);
+            }
+            it.remove();
+            cancelled++;
+        }
+        if (cancelled > 0) {
+            Log.info("Cancelled {0} pending delayed action(s) ({1})", cancelled, cause);
+        }
+    }
+
     private String messageFor(ActionCall call, String scriptId) {
         if (call.expression() == null) return call.message();
         Instant now = clock.instant();
-        ServerState state = latestState;
-        Value value = evaluator.eval(call.expression(), EvalContext.of(now, zone, state, false,
-            idleMillis(now, state), scriptVariables.getOrDefault(scriptId, Map.of())));
+        Value value = evaluator.eval(call.expression(), evalContext(now, latestState, false, scriptId));
         if (!(value instanceof Value.StringValue text)) throw new IllegalArgumentException("Message must be a string");
         if (text.value().length() > 512) throw new IllegalArgumentException("Message exceeds 512 characters");
         return text.value();

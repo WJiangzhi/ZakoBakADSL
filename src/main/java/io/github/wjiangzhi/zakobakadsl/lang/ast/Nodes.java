@@ -32,8 +32,12 @@ public final class Nodes {
 
     public record Variable(Pos pos, String name, String mode, Expr value) implements Statement {}
 
-    /** {@code cron { "..." } -> action} */
-    public record CronBlock(Pos pos, List<CronEntry> entries, Action action) implements Statement {
+    /** {@code cron { "..." } [if (guard)] [cooldown(d)] -> action} */
+    public record CronBlock(Pos pos, List<CronEntry> entries, Expr guard, Expr cooldown,
+                            Action action) implements Statement {
+        public CronBlock(Pos pos, List<CronEntry> entries, Action action) {
+            this(pos, entries, null, null, action);
+        }
         public CronBlock {
             entries = List.copyOf(entries);
         }
@@ -45,17 +49,25 @@ public final class Nodes {
         }
     }
 
-    /** {@code interval(4h) -> action} */
-    public record IntervalBlock(Pos pos, Expr period, Action action) implements Statement {
+    /** {@code interval(4h [, after = d | next = true]) [if (guard)] [cooldown(d)] -> action} */
+    public record IntervalBlock(Pos pos, Expr period, Expr initialDelay, Expr nextFlag,
+                                Expr guard, Expr cooldown, Action action) implements Statement {
         public IntervalBlock(Pos pos, long periodMillis, Action action) {
-            this(pos, new DurationLit(pos, periodMillis), action);
+            this(pos, new DurationLit(pos, periodMillis), null, null, null, null, action);
+        }
+        public IntervalBlock(Pos pos, Expr period, Action action) {
+            this(pos, period, null, null, null, null, action);
         }
     }
 
-    /** {@code event(a, b) [if (guard)] -> action} 与 {@code event { a, b } [if (guard)] -> action} */
-    public record EventBlock(Pos pos, List<EventEntry> events, Expr guard, Action action) implements Statement {
+    /** {@code event(a, b) [if (guard)] [cooldown(d)] -> action} 与 {@code event { a, b } [if (guard)] [cooldown(d)] -> action} */
+    public record EventBlock(Pos pos, List<EventEntry> events, Expr guard, Expr cooldown,
+                             Action action) implements Statement {
         public EventBlock(Pos pos, List<EventEntry> events, Action action) {
-            this(pos, events, null, action);
+            this(pos, events, null, null, action);
+        }
+        public EventBlock(Pos pos, List<EventEntry> events, Expr guard, Action action) {
+            this(pos, events, guard, null, action);
         }
         public EventBlock {
             events = List.copyOf(events);
@@ -81,15 +93,23 @@ public final class Nodes {
 
     public sealed interface ConditionNode extends Node {}
 
-    /** {@code if (guard) { actions }} */
-    public record IfCondition(Pos pos, Expr guard, Action action, boolean once, Pos chain) implements ConditionNode {
+    /** {@code if (guard) [in d] [cooldown(d)] [->] { actions }} */
+    public record IfCondition(Pos pos, Expr guard, Action action, boolean once, Pos chain,
+                              Expr sustain, Expr cooldown) implements ConditionNode {
         public IfCondition(Pos pos, Expr guard, Action action, boolean once) {
-            this(pos, guard, action, once, null);
+            this(pos, guard, action, once, null, null, null);
+        }
+        public IfCondition(Pos pos, Expr guard, Action action, boolean once, Pos chain) {
+            this(pos, guard, action, once, chain, null, null);
         }
     }
 
-    /** {@code cond { guard } -> action} */
-    public record CondCondition(Pos pos, Expr guard, Action action) implements ConditionNode {}
+    /** {@code cond { guard | block } [in d] [cooldown(d)] -> action} */
+    public record CondCondition(Pos pos, Expr guard, Action action, Expr sustain, Expr cooldown) implements ConditionNode {
+        public CondCondition(Pos pos, Expr guard, Action action) {
+            this(pos, guard, action, null, null);
+        }
+    }
 
     /** 动作组；单动作与多动作统一表示。 */
     public record Action(Pos pos, List<Call> calls) {
@@ -98,10 +118,21 @@ public final class Nodes {
         }
     }
 
-    /** {@code namespace.method(delay, args...)} */
-    public record Call(Pos pos, String namespace, String method, List<Expr> args) {
+    /** 动作块内的条件分支；{@code guard == null} 表示 {@code else}。 */
+    public record ActionBranch(Pos pos, Expr guard, List<Call> calls) {
+        public ActionBranch {
+            calls = List.copyOf(calls);
+        }
+    }
+
+    /** {@code namespace.method(delay, args...)}、变量赋值或动作块内 {@code if}。 */
+    public record Call(Pos pos, String namespace, String method, List<Expr> args, List<ActionBranch> branches) {
+        public Call(Pos pos, String namespace, String method, List<Expr> args) {
+            this(pos, namespace, method, args, List.of());
+        }
         public Call {
             args = List.copyOf(args);
+            branches = branches == null ? List.of() : List.copyOf(branches);
         }
 
         public String qualifiedName() {
@@ -144,4 +175,36 @@ public final class Nodes {
     public record Unary(Pos pos, String op, Expr operand) implements Expr {}
 
     public record Binary(Pos pos, String op, Expr left, Expr right) implements Expr {}
+
+    public record Ternary(Pos pos, Expr condition, Expr thenExpr, Expr elseExpr) implements Expr {}
+
+    public record InRange(Pos pos, Expr value, Expr start, Expr end) implements Expr {}
+
+    public record InSet(Pos pos, Expr value, List<Expr> elements) implements Expr {
+        public InSet {
+            elements = List.copyOf(elements);
+        }
+    }
+
+    /** {@code cond { ... }} 多语句块表达式（必须通过 {@code return} 返回 Boolean）。 */
+    public record BlockExpr(Pos pos, List<CondStmt> statements) implements Expr {
+        public BlockExpr {
+            statements = List.copyOf(statements);
+        }
+    }
+
+    public sealed interface CondStmt extends Node {}
+
+    public record CondVar(Pos pos, String name, String mode, Expr value) implements CondStmt {}
+
+    public record CondAssign(Pos pos, String name, Expr value) implements CondStmt {}
+
+    public record CondIf(Pos pos, Expr guard, List<CondStmt> thenBranch, List<CondStmt> elseBranch) implements CondStmt {
+        public CondIf {
+            thenBranch = List.copyOf(thenBranch);
+            elseBranch = List.copyOf(elseBranch);
+        }
+    }
+
+    public record CondReturn(Pos pos, Expr value) implements CondStmt {}
 }

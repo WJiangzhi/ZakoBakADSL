@@ -219,4 +219,49 @@ class EvaluatorTest {
         assertThrows(EvalException.class, () -> evaluator.eval(expression("10 % 0"), ctx));
         assertThrows(EvalException.class, () -> evaluator.eval(expression("5m - 10m"), ctx));
     }
+
+    @Test
+    void evaluatesRangesSetsTernaryInterpolationBuiltinsAndCondBlocks() {
+        EvalContext ctx = context("2026-11-28T23:30:00Z", // 2026-11-28 is Saturday (SAT = 6)
+            new ServerState(true, 4, true, true), false)
+            .withRuntimeState(true, 120_000L, 600_000L);
+
+        // 跨午夜时间区间与星期/集合
+        assertTrue(evaluator.test(expression("time in Time(\"23:00:00\")..Time(\"05:00:00\")"), ctx));
+        assertTrue(evaluator.test(expression("date.isWeekend && date.weekday == SAT && date.weekday in { SAT, SUN }"), ctx));
+        assertTrue(evaluator.test(expression("onlines in 1..10 && !(onlines in { 1, 2, 3 })"), ctx));
+
+        EvalContext daytime = context("2026-11-28T12:00:00Z",
+            new ServerState(true, 0, true, true), false);
+        assertFalse(evaluator.test(expression("time in Time(\"23:00:00\")..Time(\"05:00:00\")"), daytime));
+
+        // 三元表达式与字符串插值
+        assertEquals(new Value.StringValue("online=4"),
+            evaluator.eval(expression("\"online=${empty ? 0 : onlines}\""), ctx));
+        assertEquals(new Value.DurationValue(60_000L),
+            evaluator.eval(expression("empty ? now : 1m"), ctx));
+
+        // backup.* 与 server.uptime
+        assertTrue(evaluator.test(expression("backup.running && backup.sinceLast == 2m && server.uptime == 10m"), ctx));
+        assertTrue(evaluator.test(expression("backup.lastResult == \"none\" && backup.failStreak == 0"), ctx));
+
+        EvalContext failedCtx = ctx.withRuntimeState(false, 120_000L, 600_000L, "failed", 3);
+        assertTrue(evaluator.test(expression("backup.lastResult == \"failed\" && backup.failStreak == 3"), failedCtx));
+
+        // cond 语句块（含局部变量与 return）
+        var program = new Parser("test.bsza", new Lexer("test.bsza", """
+            lifecycle(day) {
+                cond {
+                    val threshold = backup.running ? 10 : 2
+                    if (onlines >= threshold) {
+                        return true
+                    }
+                    return onlines == 4
+                } -> backupJob.commit()
+            }
+            """).tokenize()).parseProgram();
+        var condGuard = ((Nodes.CondCondition) ((Nodes.LifecycleBlock) program.statements().get(0))
+            .conditions().get(0)).guard();
+        assertTrue(evaluator.test(condGuard, ctx));
+    }
 }
